@@ -10,10 +10,96 @@
     self,
     nixpkgs,
     flake-utils,
-  }:
-    flake-utils.lib.eachDefaultSystem (system: let
-      pkgs = nixpkgs.legacyPackages.${system};
-    in {
-      packages.default = pkgs.hello;
-    });
+  }: let
+    gitRev = self.shortRev or (self.dirtyShortRev or null);
+  in
+    flake-utils.lib.eachDefaultSystem (
+      system: let
+        pkgs = nixpkgs.legacyPackages.${system};
+        inherit (pkgs) lib;
+        isLinux = pkgs.stdenv.hostPlatform.isLinux;
+        cairn = pkgs.callPackage ./nix/package.nix {inherit gitRev;};
+      in
+        {
+          formatter = pkgs.alejandra;
+
+          devShells.default = pkgs.mkShell (
+            {
+              nativeBuildInputs = with pkgs;
+                [
+                  rustc
+                  cargo
+                  clippy
+                  rustfmt
+                  rust-analyzer
+                ]
+                ++ lib.optionals isLinux [
+                  pkg-config
+                  clang
+                  rustPlatform.bindgenHook
+                  xwayland-satellite
+                ];
+
+              buildInputs = with pkgs;
+                lib.optionals isLinux [
+                  wayland
+                  wayland-protocols
+                  libxkbcommon
+                  libinput
+                  seatd
+                  udev
+                  mesa
+                  libgbm
+                  libdisplay-info_0_3
+                  libGL
+                  pango
+                  cairo
+                  pixman
+                  libdrm
+                  dbus
+                ];
+            }
+            // lib.optionalAttrs isLinux {
+              LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
+              LD_LIBRARY_PATH = lib.makeLibraryPath (
+                with pkgs; [
+                  wayland
+                  libxkbcommon
+                  libGL
+                  mesa
+                  libgbm
+                  libdrm
+                  pixman
+                  libinput
+                  seatd
+                  udev
+                  libdisplay-info_0_3
+                ]
+              );
+            }
+          );
+        }
+        // lib.optionalAttrs isLinux {
+          packages = rec {
+            inherit cairn;
+            default = cairn;
+          };
+
+          apps.default = {
+            type = "app";
+            program = lib.getExe cairn;
+            meta = {inherit (cairn.meta) description;};
+          };
+        }
+    )
+    // {
+      overlays.default = final: _prev: {
+        cairn = final.callPackage ./nix/package.nix {inherit gitRev;};
+      };
+
+      nixosModules = rec {
+        default = import ./nix/nixos-module.nix {inherit self;};
+        cairn = default;
+      };
+    };
 }
