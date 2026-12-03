@@ -79,6 +79,9 @@ impl SessionGuard {
             extra_env,
         );
 
+        // Clear stale state from any crashed previous Wayland session synchronously before starting.
+        run_best_effort_simple("systemctl", &["--user", "stop", "graphical-session.target"]);
+
         run_best_effort(
             "systemctl",
             &["--user", "start", "--no-block", "kanso-session.target"],
@@ -165,7 +168,16 @@ fn run_best_effort_simple(program: &str, args: &[&str]) {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    if let Err(err) = cmd.status() {
-        warn!(%program, error = %err, "failed stopping session target");
+    match cmd.status() {
+        Ok(status) if !status.success() => {
+            debug!(%program, ?args, code = ?status.code(), "session helper exited non-zero");
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            debug!(%program, error = %err, "session helper unavailable");
+        }
+        Err(err) => {
+            warn!(%program, ?args, error = %err, "failed stopping session target");
+        }
+        Ok(_) => {}
     }
 }

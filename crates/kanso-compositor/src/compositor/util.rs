@@ -4,7 +4,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
 
 use kanso_config::{
-    DecorationMode as CfgDecorationMode, EdgeConfig, OutputModeConfig, ScaleRuleConfig,
+    DecorationMode as CfgDecorationMode, EdgeConfig, LaunchMode, OutputModeConfig, ScaleRuleConfig,
     WindowRuleConfig,
 };
 use kanso_core::{DecorationMode, Edge, OutputMode, ScaleRule, WindowRuleSpec, WorkspaceId};
@@ -144,6 +144,16 @@ pub fn output_mode_name(mode: OutputMode) -> &'static str {
         OutputMode::Extend => "extend",
         OutputMode::ExternalOnly => "external",
         OutputMode::InternalOnly => "internal",
+    }
+}
+
+/// Parse an IPC launch mode string (`confirm` | `always` | `never`).
+pub fn parse_launch_mode_str(mode: &str) -> Option<LaunchMode> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "confirm" => Some(LaunchMode::Confirm),
+        "always" => Some(LaunchMode::Always),
+        "never" => Some(LaunchMode::Never),
+        _ => None,
     }
 }
 

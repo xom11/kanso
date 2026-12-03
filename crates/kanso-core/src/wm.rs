@@ -46,6 +46,12 @@ pub struct WindowState {
     pub inhibit_idle: bool,
     /// Negotiated decoration mode (`Client` or `Server`).
     pub decoration: DecorationMode,
+    /// Active snap target if the window is currently snapped.
+    #[serde(default)]
+    pub snapped: Option<SnapTarget>,
+    /// Whether the window geometry currently reflects a WM-imposed size.
+    #[serde(default)]
+    pub has_wm_size: bool,
 }
 
 /// Declarative rule matched against newly mapped windows.
@@ -76,6 +82,15 @@ pub enum MruScope {
     ActiveWorkspace,
     /// Consider all non-minimized windows across every workspace.
     Global,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RuleMatchState {
+    workspace: Option<WorkspaceId>,
+    always_on_top: Option<bool>,
+    decoration: Option<DecorationMode>,
+    inhibit_idle: Option<bool>,
+    initial_rect: Option<LogicalRect>,
 }
 
 #[derive(Debug, Clone)]
@@ -351,33 +366,13 @@ impl StackingManager {
         let app_id = app_id.into();
         let title = title.into();
 
-        let mut workspace = self.active_workspace;
-        let mut always_on_top = false;
-        let mut decoration = self.default_decoration;
-        let mut inhibit_idle = false;
-        let mut rect = initial_rect;
-
-        for rule in &self.rules {
-            if rule.matches(&app_id, &title) {
-                if let Some(ws) = rule.spec.workspace {
-                    if ws.get() >= 1 && ws.get() <= self.workspace_count {
-                        workspace = ws;
-                    }
-                }
-                if let Some(aot) = rule.spec.always_on_top {
-                    always_on_top = aot;
-                }
-                if let Some(dec) = rule.spec.decoration {
-                    decoration = dec;
-                }
-                if let Some(inh) = rule.spec.inhibit_idle {
-                    inhibit_idle = inh;
-                }
-                if let Some(r) = rule.spec.initial_rect {
-                    rect = r;
-                }
-            }
-        }
+        let matched = self.evaluate_rules(&app_id, &title);
+        let workspace = matched.workspace.unwrap_or(self.active_workspace);
+        let always_on_top = matched.always_on_top.unwrap_or(false);
+        let decoration = matched.decoration.unwrap_or(self.default_decoration);
+        let inhibit_idle = matched.inhibit_idle.unwrap_or(false);
+        let has_wm_size = matched.initial_rect.is_some();
+        let rect = matched.initial_rect.unwrap_or(initial_rect);
 
         let clamped_rect = rect.clamp_into(workarea);
         let id = WindowId(self.next_id);
@@ -398,6 +393,8 @@ impl StackingManager {
             always_on_top,
             inhibit_idle,
             decoration,
+            snapped: None,
+            has_wm_size,
         };
 
         self.windows.insert(id, state);
@@ -497,8 +494,17 @@ impl StackingManager {
                 }
             }
         };
+        let prev = self.focused;
         let target = candidates[idx];
         if self.focus_window(target).is_ok() {
+            if step > 0 {
+                if let Some(prev_id) = prev {
+                    if prev_id != target && candidates.contains(&prev_id) {
+                        self.mru.retain(|&w| w != prev_id);
+                        self.mru.push(prev_id);
+                    }
+                }
+            }
             Some(target)
         } else {
             None
@@ -599,7 +605,7 @@ impl StackingManager {
         workarea: LogicalRect,
     ) -> Result<LogicalRect, CoreError> {
         let rect = compute_snap_rect(target, workarea, self.gap);
-        self.apply_snap_rect(id, rect)
+        self.apply_snap_rect(id, target, rect)
     }
 
     /// Snaps `id` to `target` within `workarea` aligned to `scale`'s physical pixel grid.
@@ -611,12 +617,13 @@ impl StackingManager {
         scale: f64,
     ) -> Result<LogicalRect, CoreError> {
         let rect = snap_logical_to_pixel_grid(compute_snap_rect(target, workarea, self.gap), scale);
-        self.apply_snap_rect(id, rect)
+        self.apply_snap_rect(id, target, rect)
     }
 
     fn apply_snap_rect(
         &mut self,
         id: WindowId,
+        target: SnapTarget,
         rect: LogicalRect,
     ) -> Result<LogicalRect, CoreError> {
         let Some(w) = self.windows.get_mut(&id) else {
@@ -627,6 +634,8 @@ impl StackingManager {
         }
         w.maximized = false;
         w.pre_max = None;
+        w.snapped = Some(target);
+        w.has_wm_size = true;
         w.rect = rect;
         Ok(rect)
     }
@@ -654,10 +663,14 @@ impl StackingManager {
             w.output = output_id;
             w.rect = sanitize_rect(workarea);
             w.maximized = true;
+            w.snapped = None;
+            w.has_wm_size = true;
             return Ok(true);
         }
 
         w.maximized = false;
+        w.snapped = None;
+        w.has_wm_size = true;
         w.output = output_id.clone();
         if let Some((saved_rect, saved_output)) = w.pre_max.take() {
             if saved_output == output_id {
@@ -693,9 +706,11 @@ impl StackingManager {
                 w.pre_fullscreen = Some(w.rect);
                 w.rect = sanitize_rect(output_rect);
                 w.fullscreen = true;
+                w.has_wm_size = true;
                 true
             } else {
                 w.fullscreen = false;
+                w.has_wm_size = true;
                 if let Some(prev) = w.pre_fullscreen.take() {
                     w.rect = prev;
                 }
@@ -756,18 +771,19 @@ impl StackingManager {
 
     /// Updates window geometry after an interactive move (no-op if fullscreen).
     pub fn move_window(&mut self, id: WindowId, new_rect: LogicalRect) -> Result<(), CoreError> {
-        self.set_interactive_rect(id, new_rect)
+        self.set_interactive_rect(id, new_rect, false)
     }
 
     /// Updates window geometry after an interactive resize (no-op if fullscreen).
     pub fn resize_window(&mut self, id: WindowId, new_rect: LogicalRect) -> Result<(), CoreError> {
-        self.set_interactive_rect(id, new_rect)
+        self.set_interactive_rect(id, new_rect, true)
     }
 
     fn set_interactive_rect(
         &mut self,
         id: WindowId,
         new_rect: LogicalRect,
+        set_wm_size: bool,
     ) -> Result<(), CoreError> {
         let Some(w) = self.windows.get_mut(&id) else {
             return Err(CoreError::WindowNotFound(id));
@@ -777,6 +793,10 @@ impl StackingManager {
         }
         w.maximized = false;
         w.pre_max = None;
+        w.snapped = None;
+        if set_wm_size {
+            w.has_wm_size = true;
+        }
         w.rect = sanitize_rect(new_rect);
         Ok(())
     }
@@ -790,17 +810,102 @@ impl StackingManager {
         Ok(())
     }
 
-    /// Updates the tracked title for `id`.
+    /// Updates the tracked `app_id` for `id`, re-evaluating matching window rules.
+    ///
+    /// When `app_id` was previously empty (e.g. a Wayland client setting `app_id` after initial
+    /// map) and a newly matching rule specifies `workspace`, the window is moved to that workspace.
+    pub fn update_window_app_id(
+        &mut self,
+        id: WindowId,
+        app_id: impl Into<String>,
+    ) -> Result<(), CoreError> {
+        let new_app_id = app_id.into();
+        let (old_app_id, title) = {
+            let Some(w) = self.windows.get(&id) else {
+                return Err(CoreError::WindowNotFound(id));
+            };
+            (w.app_id.clone(), w.title.clone())
+        };
+        let was_empty = old_app_id.is_empty();
+        let prev = self.evaluate_rules(&old_app_id, &title);
+        let next = self.evaluate_rules(&new_app_id, &title);
+        let is_non_empty = !new_app_id.is_empty();
+        if let Some(w) = self.windows.get_mut(&id) {
+            w.app_id = new_app_id;
+        }
+        self.apply_rule_transition(id, &prev, &next, was_empty && is_non_empty);
+        Ok(())
+    }
+
+    /// Updates the tracked title for `id`, re-evaluating matching window rules.
     pub fn update_window_title(
         &mut self,
         id: WindowId,
         title: impl Into<String>,
     ) -> Result<(), CoreError> {
-        let Some(w) = self.windows.get_mut(&id) else {
-            return Err(CoreError::WindowNotFound(id));
+        let new_title = title.into();
+        let (app_id, old_title) = {
+            let Some(w) = self.windows.get(&id) else {
+                return Err(CoreError::WindowNotFound(id));
+            };
+            (w.app_id.clone(), w.title.clone())
         };
-        w.title = title.into();
+        let prev = self.evaluate_rules(&app_id, &old_title);
+        let next = self.evaluate_rules(&app_id, &new_title);
+        if let Some(w) = self.windows.get_mut(&id) {
+            w.title = new_title;
+        }
+        self.apply_rule_transition(id, &prev, &next, false);
         Ok(())
+    }
+
+    /// Migrates all windows currently assigned to `removed_output` onto `fallback_output`.
+    ///
+    /// Maximized windows expand to `fallback_workarea`, non-fullscreen windows clamp into
+    /// `fallback_workarea`, and fullscreen windows only reassign their output.
+    pub fn migrate_windows_from_output(
+        &mut self,
+        removed_output: &OutputId,
+        fallback_output: &OutputId,
+        fallback_workarea: LogicalRect,
+    ) -> Vec<WindowId> {
+        let mut migrated = Vec::new();
+        for (&id, w) in &mut self.windows {
+            if &w.output == removed_output {
+                w.output = fallback_output.clone();
+                if w.maximized {
+                    w.rect = sanitize_rect(fallback_workarea);
+                    w.has_wm_size = true;
+                } else if !w.fullscreen {
+                    let old = w.rect;
+                    let clamped = old.clamp_into(fallback_workarea);
+                    if (clamped.width - old.width).abs() > f64::EPSILON
+                        || (clamped.height - old.height).abs() > f64::EPSILON
+                    {
+                        w.has_wm_size = true;
+                    }
+                    w.rect = clamped;
+                }
+                migrated.push(id);
+            }
+        }
+        migrated.sort_by_key(|id| id.0);
+        migrated
+    }
+
+    /// Restores the most recently minimized window within [`Self::mru_scope`].
+    pub fn unminimize_last(&mut self) -> Option<WindowId> {
+        let target = self.mru.iter().copied().find(|id| {
+            self.windows.get(id).is_some_and(|w| {
+                w.minimized
+                    && match self.mru_scope {
+                        MruScope::ActiveWorkspace => w.workspace == self.active_workspace,
+                        MruScope::Global => true,
+                    }
+            })
+        })?;
+        let _ = self.set_minimized(target, false);
+        Some(target)
     }
 
     /// Updates the per-window idle inhibition flag for `id`.
@@ -819,6 +924,14 @@ impl StackingManager {
         self.active_workspace = ws;
         self.focus_top_mru_on_active_workspace();
         Ok(self.focused)
+    }
+
+    /// Switches the active workspace by `delta`, wrapping across `1..=workspace_count`.
+    pub fn switch_workspace_relative(&mut self, delta: isize) -> WorkspaceId {
+        let count = self.workspace_count.max(1) as isize;
+        let next_raw = (self.active_workspace.get() as isize - 1 + delta).rem_euclid(count) + 1;
+        let _ = self.switch_workspace(WorkspaceId(next_raw as u8));
+        self.active_workspace
     }
 
     /// Moves `id` to workspace `ws`.
@@ -858,6 +971,84 @@ impl StackingManager {
         }
 
         Ok(self.focused)
+    }
+
+    fn evaluate_rules(&self, app_id: &str, title: &str) -> RuleMatchState {
+        let mut matched = RuleMatchState::default();
+        for rule in &self.rules {
+            if rule.matches(app_id, title) {
+                if let Some(ws) = rule.spec.workspace {
+                    if ws.get() >= 1 && ws.get() <= self.workspace_count {
+                        matched.workspace = Some(ws);
+                    }
+                }
+                if let Some(aot) = rule.spec.always_on_top {
+                    matched.always_on_top = Some(aot);
+                }
+                if let Some(dec) = rule.spec.decoration {
+                    matched.decoration = Some(dec);
+                }
+                if let Some(inh) = rule.spec.inhibit_idle {
+                    matched.inhibit_idle = Some(inh);
+                }
+                if let Some(r) = rule.spec.initial_rect {
+                    matched.initial_rect = Some(r);
+                }
+            }
+        }
+        matched
+    }
+
+    fn apply_rule_transition(
+        &mut self,
+        id: WindowId,
+        prev: &RuleMatchState,
+        next: &RuleMatchState,
+        allow_workspace_override: bool,
+    ) {
+        let mut raised_aot = false;
+        let mut moved_from_active_ws = false;
+
+        if let Some(w) = self.windows.get_mut(&id) {
+            if let Some(aot) = next.always_on_top {
+                if !w.always_on_top && aot {
+                    raised_aot = true;
+                }
+                w.always_on_top = aot;
+            } else if prev.always_on_top.is_some() {
+                w.always_on_top = false;
+            }
+
+            if let Some(dec) = next.decoration {
+                w.decoration = dec;
+            } else if prev.decoration.is_some() {
+                w.decoration = self.default_decoration;
+            }
+
+            if let Some(inh) = next.inhibit_idle {
+                w.inhibit_idle = inh;
+            } else if prev.inhibit_idle.is_some() {
+                w.inhibit_idle = false;
+            }
+
+            if allow_workspace_override && prev.workspace.is_none() {
+                if let Some(ws) = next.workspace {
+                    if w.workspace != ws {
+                        if self.focused == Some(id) && ws != self.active_workspace {
+                            moved_from_active_ws = true;
+                        }
+                        w.workspace = ws;
+                    }
+                }
+            }
+        }
+
+        if raised_aot {
+            raise_to_top(&mut self.stack_order, id);
+        }
+        if moved_from_active_ws {
+            self.focus_top_mru_on_active_workspace();
+        }
     }
 
     fn preview_window(&mut self, id: WindowId) -> Option<WindowId> {
@@ -954,11 +1145,26 @@ mod tests {
         let a = wm.add_window("app", "A", rect_100(0.0, 0.0), out("DP-1"), wa());
         assert_eq!(wm.mru_order(), &[a, b, c]);
 
-        // From A, step +2 picks C; then from [C, A, B], step -1 wraps to B.
-        assert_eq!(wm.mru_cycle(2), Some(c));
+        // Repeated single-step forward cycling rotates cleanly through [a -> b -> c -> a].
+        assert_eq!(wm.mru_cycle(1), Some(b));
+        assert_eq!(wm.mru_order(), &[b, c, a]);
+        assert_eq!(wm.mru_cycle(1), Some(c));
+        assert_eq!(wm.mru_order(), &[c, a, b]);
+        assert_eq!(wm.mru_cycle(1), Some(a));
+        assert_eq!(wm.mru_order(), &[a, b, c]);
+
+        // Repeated single-step backward cycling walks in reverse [a -> c -> b -> a].
+        assert_eq!(wm.mru_cycle(-1), Some(c));
         assert_eq!(wm.mru_order(), &[c, a, b]);
         assert_eq!(wm.mru_cycle(-1), Some(b));
         assert_eq!(wm.mru_order(), &[b, c, a]);
+        assert_eq!(wm.mru_cycle(-1), Some(a));
+        assert_eq!(wm.mru_order(), &[a, b, c]);
+
+        // Explicit multi-step forward jump (+2) picks C from [a, b, c].
+        assert_eq!(wm.mru_cycle_in_scope(2, MruScope::ActiveWorkspace), Some(c));
+        assert_eq!(wm.focused_window(), Some(c));
+        assert_eq!(wm.mru_order(), &[c, b, a]);
     }
 
     #[test]
@@ -1344,5 +1550,251 @@ mod tests {
         assert_eq!(wm.render_order_for_output(&dp1), vec![w1]);
         assert_eq!(wm.render_order_for_output(&dp2), vec![w2]);
         assert_eq!(wm.window_count(), 2);
+    }
+
+    #[test]
+    fn mru_cycle_global_walks_all_windows_across_workspaces_without_ping_pong() {
+        let mut wm = StackingManager::default();
+        let w1 = wm.add_window("app", "1", rect_100(0.0, 0.0), out("DP-1"), wa());
+        wm.switch_workspace(WorkspaceId(2)).unwrap();
+        let w2 = wm.add_window("app", "2", rect_100(0.0, 0.0), out("DP-1"), wa());
+        wm.switch_workspace(WorkspaceId(3)).unwrap();
+        let w3 = wm.add_window("app", "3", rect_100(0.0, 0.0), out("DP-1"), wa());
+
+        // MRU starts at [w3, w2, w1]; global step +1 walks w3 -> w2 -> w1 -> w3.
+        assert_eq!(wm.mru_order(), &[w3, w2, w1]);
+        assert_eq!(wm.mru_cycle_in_scope(1, MruScope::Global), Some(w2));
+        assert_eq!(wm.active_workspace(), WorkspaceId(2));
+        assert_eq!(wm.mru_cycle_in_scope(1, MruScope::Global), Some(w1));
+        assert_eq!(wm.active_workspace(), WorkspaceId(1));
+        assert_eq!(wm.mru_cycle_in_scope(1, MruScope::Global), Some(w3));
+        assert_eq!(wm.active_workspace(), WorkspaceId(3));
+        assert_eq!(wm.mru_order(), &[w3, w2, w1]);
+    }
+
+    #[test]
+    fn update_window_app_id_and_title_reevaluate_rules_cleanly() {
+        let mut wm = StackingManager::default();
+        wm.add_rule(WindowRuleSpec {
+            app_id_regex: Some("^browser$".to_owned()),
+            workspace: Some(WorkspaceId(2)),
+            always_on_top: Some(false),
+            decoration: Some(DecorationMode::Server),
+            inhibit_idle: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+        wm.add_rule(WindowRuleSpec {
+            title_regex: Some("^Picture-in-Picture$".to_owned()),
+            always_on_top: Some(true),
+            inhibit_idle: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let base = wm.add_window("foot", "shell", rect_100(0.0, 0.0), out("DP-1"), wa());
+        // Window maps initially with empty app_id onto active workspace 1.
+        let late = wm.add_window("", "Loading...", rect_100(10.0, 10.0), out("DP-1"), wa());
+        assert_eq!(wm.focused_window(), Some(late));
+        assert_eq!(wm.window(late).unwrap().workspace, WorkspaceId(1));
+
+        // Client sets app_id after map -> moves to workspace 2 and transfers focus back to `base`.
+        wm.update_window_app_id(late, "browser").unwrap();
+        let st = wm.window(late).unwrap();
+        assert_eq!(st.app_id, "browser");
+        assert_eq!(st.workspace, WorkspaceId(2));
+        assert_eq!(st.decoration, DecorationMode::Server);
+        assert!(st.inhibit_idle);
+        assert!(!st.always_on_top);
+        assert_eq!(wm.focused_window(), Some(base));
+
+        // Dynamic title matching PiP rule turns on always_on_top + inhibit_idle; changing away resets.
+        let player = wm.add_window("mpv", "Clip", rect_100(20.0, 20.0), out("DP-1"), wa());
+        assert!(!wm.window(player).unwrap().always_on_top);
+        assert!(!wm.window(player).unwrap().inhibit_idle);
+
+        wm.update_window_title(player, "Picture-in-Picture")
+            .unwrap();
+        assert!(wm.window(player).unwrap().always_on_top);
+        assert!(wm.window(player).unwrap().inhibit_idle);
+        assert_eq!(wm.render_order().last(), Some(&player));
+
+        wm.update_window_title(player, "Clip 2").unwrap();
+        assert!(!wm.window(player).unwrap().always_on_top);
+        assert!(!wm.window(player).unwrap().inhibit_idle);
+
+        // Manual toggles on unmatched windows survive title updates.
+        wm.toggle_always_on_top(base).unwrap();
+        wm.set_inhibit_idle(base, true).unwrap();
+        wm.update_window_title(base, "htop").unwrap();
+        assert!(wm.window(base).unwrap().always_on_top);
+        assert!(wm.window(base).unwrap().inhibit_idle);
+
+        assert_eq!(
+            wm.update_window_app_id(WindowId(999), "x"),
+            Err(CoreError::WindowNotFound(WindowId(999)))
+        );
+    }
+
+    #[test]
+    fn migrate_windows_from_output_handles_floating_maximized_and_fullscreen() {
+        let mut wm = StackingManager::default();
+        let dp1 = out("DP-1");
+        let edp = out("eDP-1");
+        let dp_wa = LogicalRect::new(1536.0, 0.0, 1920.0, 1080.0);
+        let edp_wa = LogicalRect::new(0.0, 0.0, 1280.0, 720.0);
+
+        let floating = wm.add_window(
+            "app",
+            "Float",
+            LogicalRect::new(1600.0, 100.0, 1600.0, 900.0),
+            dp1.clone(),
+            dp_wa,
+        );
+        let maxed = wm.add_window(
+            "app",
+            "Max",
+            LogicalRect::new(1600.0, 100.0, 600.0, 400.0),
+            dp1.clone(),
+            dp_wa,
+        );
+        wm.toggle_maximize(maxed, dp_wa, dp1.clone()).unwrap();
+
+        let fs = wm.add_window(
+            "app",
+            "FS",
+            LogicalRect::new(1600.0, 100.0, 800.0, 600.0),
+            dp1.clone(),
+            dp_wa,
+        );
+        wm.toggle_fullscreen(fs, dp_wa).unwrap();
+
+        let stay = wm.add_window(
+            "app",
+            "Stay",
+            LogicalRect::new(50.0, 50.0, 400.0, 300.0),
+            edp.clone(),
+            edp_wa,
+        );
+
+        let migrated = wm.migrate_windows_from_output(&dp1, &edp, edp_wa);
+        assert_eq!(migrated, vec![floating, maxed, fs]);
+
+        let float_st = wm.window(floating).unwrap();
+        assert_eq!(float_st.output, edp);
+        assert_eq!(float_st.rect, edp_wa);
+        assert!(float_st.has_wm_size);
+
+        let max_st = wm.window(maxed).unwrap();
+        assert_eq!(max_st.output, edp);
+        assert_eq!(max_st.rect, edp_wa);
+        assert!(max_st.maximized);
+
+        let fs_st = wm.window(fs).unwrap();
+        assert_eq!(fs_st.output, edp);
+        assert_eq!(fs_st.rect, dp_wa);
+        assert!(fs_st.fullscreen);
+
+        assert_eq!(wm.window(stay).unwrap().output, edp);
+        assert_eq!(
+            wm.window(stay).unwrap().rect,
+            LogicalRect::new(50.0, 50.0, 400.0, 300.0)
+        );
+    }
+
+    #[test]
+    fn unminimize_last_and_switch_workspace_relative_work_across_scopes() {
+        let mut wm = StackingManager::default();
+        assert_eq!(wm.unminimize_last(), None);
+
+        let w1 = wm.add_window("app", "1", rect_100(0.0, 0.0), out("eDP-1"), wa());
+        let w2 = wm.add_window("app", "2", rect_100(10.0, 10.0), out("eDP-1"), wa());
+        let w3 = wm.add_window("app", "3", rect_100(20.0, 20.0), out("eDP-1"), wa());
+
+        // Move w1 to workspace 2.
+        wm.send_to_workspace(w1, WorkspaceId(2), true).unwrap();
+        wm.set_minimized(w1, true).unwrap();
+
+        // Switch back to ws 1 and minimize w3, then w2.
+        assert_eq!(wm.switch_workspace_relative(-1), WorkspaceId(1));
+        assert_eq!(wm.switch_workspace_relative(-1), WorkspaceId(4));
+        assert_eq!(wm.switch_workspace_relative(1), WorkspaceId(1));
+        wm.set_minimized(w3, true).unwrap();
+        wm.set_minimized(w2, true).unwrap();
+
+        // ActiveWorkspace scope restores w2 then w3, ignoring minimized w1 on ws 2.
+        assert_eq!(wm.unminimize_last(), Some(w2));
+        assert!(!wm.window(w2).unwrap().minimized);
+        assert_eq!(wm.focused_window(), Some(w2));
+        assert_eq!(wm.unminimize_last(), Some(w3));
+        assert_eq!(wm.unminimize_last(), None);
+
+        // Global scope finds minimized w1 on ws 2.
+        wm.set_mru_scope(MruScope::Global);
+        assert_eq!(wm.unminimize_last(), Some(w1));
+        assert!(!wm.window(w1).unwrap().minimized);
+        assert_eq!(wm.unminimize_last(), None);
+    }
+
+    #[test]
+    fn snapped_and_has_wm_size_track_explicit_wm_geometry_transitions() {
+        let mut wm = StackingManager::default();
+        wm.add_rule(WindowRuleSpec {
+            app_id_regex: Some("^sized-rule$".to_owned()),
+            initial_rect: Some(LogicalRect::new(20.0, 20.0, 500.0, 400.0)),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Natural-size floating window starts with has_wm_size = false and snapped = None.
+        let win = wm.add_window("float", "Nat", rect_100(0.0, 0.0), out("eDP-1"), wa());
+        assert!(!wm.window(win).unwrap().has_wm_size);
+        assert_eq!(wm.window(win).unwrap().snapped, None);
+
+        // Moving without resizing preserves has_wm_size = false.
+        wm.move_window(win, rect_100(50.0, 50.0)).unwrap();
+        assert!(!wm.window(win).unwrap().has_wm_size);
+
+        // Snapping sets snapped = Some(...) and has_wm_size = true.
+        wm.snap_to_target(win, SnapTarget::QuarterTopLeft, wa())
+            .unwrap();
+        assert_eq!(
+            wm.window(win).unwrap().snapped,
+            Some(SnapTarget::QuarterTopLeft)
+        );
+        assert!(wm.window(win).unwrap().has_wm_size);
+
+        // Move clears snapped while keeping has_wm_size = true.
+        wm.move_window(win, rect_100(10.0, 10.0)).unwrap();
+        assert_eq!(wm.window(win).unwrap().snapped, None);
+        assert!(wm.window(win).unwrap().has_wm_size);
+
+        // Scaled snap sets snapped and has_wm_size; maximize clears snapped and preserves has_wm_size on restore.
+        wm.snap_to_target_scaled(win, SnapTarget::Half(Edge::Right), wa(), 1.25)
+            .unwrap();
+        assert_eq!(
+            wm.window(win).unwrap().snapped,
+            Some(SnapTarget::Half(Edge::Right))
+        );
+        wm.toggle_maximize(win, wa(), out("eDP-1")).unwrap();
+        assert_eq!(wm.window(win).unwrap().snapped, None);
+        assert!(wm.window(win).unwrap().has_wm_size);
+        wm.toggle_maximize(win, wa(), out("eDP-1")).unwrap();
+        assert!(wm.window(win).unwrap().has_wm_size);
+
+        // Fullscreen enter & exit keeps has_wm_size = true; rule initial_rect starts with has_wm_size = true.
+        wm.toggle_fullscreen(win, wa()).unwrap();
+        assert!(wm.window(win).unwrap().has_wm_size);
+        wm.toggle_fullscreen(win, wa()).unwrap();
+        assert!(wm.window(win).unwrap().has_wm_size);
+
+        let ruled = wm.add_window("sized-rule", "R", rect_100(0.0, 0.0), out("eDP-1"), wa());
+        assert!(wm.window(ruled).unwrap().has_wm_size);
+
+        let resized = wm.add_window("float", "R2", rect_100(0.0, 0.0), out("eDP-1"), wa());
+        assert!(!wm.window(resized).unwrap().has_wm_size);
+        wm.resize_window(resized, LogicalRect::new(0.0, 0.0, 700.0, 500.0))
+            .unwrap();
+        assert!(wm.window(resized).unwrap().has_wm_size);
     }
 }

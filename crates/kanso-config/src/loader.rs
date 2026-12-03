@@ -7,7 +7,7 @@ use regex::Regex;
 
 use crate::error::ConfigError;
 use crate::keybind::{KeyCombo, TriggerPhase};
-use crate::launcher::load_launcher_toml;
+use crate::launcher::{load_launcher_toml, LauncherTable};
 use crate::schema::{
     ActionConfig, AutostartCommand, AutostartConfig, Config, ValidatedConfig, ValidatedKeybind,
     ValidatedWindowRule,
@@ -426,7 +426,7 @@ fn finalize_and_validate(
         }
     }
 
-    let (launcher_file, launcher_table) =
+    let (launcher_file, launcher_table, inline_launcher_chords) =
         resolve_and_load_launcher(&config, root_path, &mut errors);
 
     let launcher_len = launcher_table.as_ref().map_or(0, |t| t.entries.len());
@@ -434,15 +434,19 @@ fn finalize_and_validate(
     let mut keybind_index: BTreeMap<(KeyCombo, TriggerPhase), usize> = BTreeMap::new();
 
     if let Some(ref table) = launcher_table {
-        let launcher_source = launcher_file
-            .clone()
-            .unwrap_or_else(|| root_path.to_path_buf());
         for entry in table.entries.values() {
+            let entry_source = if inline_launcher_chords.contains(&entry.chord) {
+                root_path.to_path_buf()
+            } else {
+                launcher_file
+                    .clone()
+                    .unwrap_or_else(|| root_path.to_path_buf())
+            };
             let combo = match KeyCombo::parse(&entry.chord) {
                 Ok(c) => c,
                 Err(message) => {
                     errors.push(ConfigError::InvalidLauncherEntry {
-                        path: launcher_source.clone(),
+                        path: entry_source,
                         chord: entry.chord.clone(),
                         message,
                     });
@@ -457,7 +461,7 @@ fn finalize_and_validate(
                     candidates: entry.candidates.clone(),
                     launch_mode: entry.launch,
                 },
-                source_file: launcher_source.clone(),
+                source_file: entry_source,
             });
             keybind_index.insert((combo, TriggerPhase::Press), pos);
         }
@@ -750,6 +754,19 @@ fn validate_scalar_sections(config: &mut Config, root_path: &Path, errors: &mut 
         .scale_rules
         .sort_by_key(|rule| std::cmp::Reverse(rule.min_width));
 
+    validate_optional_non_empty(
+        config.outputs.on_external_connected_cmd.as_deref(),
+        "outputs.on_external_connected_cmd",
+        root_path,
+        errors,
+    );
+    validate_optional_non_empty(
+        config.idle.fade_cmd.as_deref(),
+        "idle.fade_cmd",
+        root_path,
+        errors,
+    );
+
     for dev in &config.hardware.drm_devices {
         if dev.trim().is_empty() {
             errors.push(ConfigError::InvalidValue {
@@ -766,6 +783,45 @@ fn validate_scalar_sections(config: &mut Config, root_path: &Path, errors: &mut 
             field: "xwayland.binary",
             message: "binary path must not be empty when xwayland is enabled".to_string(),
         });
+    }
+
+    if let Some(ref launcher) = config.launcher {
+        if launcher.confirm_timeout_ms == 0 {
+            errors.push(ConfigError::InvalidValue {
+                path: root_path.to_path_buf(),
+                field: "launcher.confirm_timeout_ms",
+                message: "must be > 0".to_string(),
+            });
+        }
+        validate_optional_non_empty(
+            launcher.command_template.as_deref(),
+            "launcher.command_template",
+            root_path,
+            errors,
+        );
+        validate_optional_non_empty(
+            launcher.confirm_notify_cmd.as_deref(),
+            "launcher.confirm_notify_cmd",
+            root_path,
+            errors,
+        );
+    }
+}
+
+fn validate_optional_non_empty(
+    value: Option<&str>,
+    field: &'static str,
+    root_path: &Path,
+    errors: &mut Vec<ConfigError>,
+) {
+    if let Some(raw) = value {
+        if raw.trim().is_empty() {
+            errors.push(ConfigError::InvalidValue {
+                path: root_path.to_path_buf(),
+                field,
+                message: "must not be empty".to_string(),
+            });
+        }
     }
 }
 
@@ -820,12 +876,16 @@ fn validate_action(action: &ActionConfig, max_workspaces: u8) -> Result<(), Stri
         | ActionConfig::ToggleMaximize
         | ActionConfig::ToggleFullscreen
         | ActionConfig::Minimize
+        | ActionConfig::UnminimizeLast
         | ActionConfig::ToggleAlwaysOnTop
         | ActionConfig::Snap { .. }
         | ActionConfig::MruPingPong
         | ActionConfig::NextWindow
         | ActionConfig::PreviousWindow
+        | ActionConfig::NextWorkspace
+        | ActionConfig::PreviousWorkspace
         | ActionConfig::SetOutputMode(_)
+        | ActionConfig::Lock { .. }
         | ActionConfig::ReloadConfig
         | ActionConfig::Quit
         | ActionConfig::ToggleCaffeine => {}
@@ -837,7 +897,7 @@ fn resolve_and_load_launcher(
     config: &Config,
     root_path: &Path,
     errors: &mut Vec<ConfigError>,
-) -> (Option<PathBuf>, Option<crate::launcher::LauncherTable>) {
+) -> (Option<PathBuf>, Option<LauncherTable>, HashSet<String>) {
     let base_dir = root_path.parent().unwrap_or_else(|| Path::new("."));
 
     let launcher_section_file = config.launcher.as_ref().and_then(|l| l.file.as_deref());
@@ -883,27 +943,96 @@ fn resolve_and_load_launcher(
                         b.display()
                     ),
                 });
-                return (None, None);
+                None
+            } else {
+                Some(a_cmp)
             }
-            Some(a_cmp)
         }
         (Some(a), None) => Some(a),
         (None, Some(b)) => Some(b),
         (None, None) => None,
     };
 
-    let Some(launcher_path) = chosen else {
-        return (None, None);
+    let (launcher_file, base_table) = match chosen {
+        Some(launcher_path) => match load_launcher_toml(&launcher_path) {
+            Ok(table) => {
+                let canonical = fs::canonicalize(&launcher_path).unwrap_or(launcher_path);
+                (Some(canonical), Some(table))
+            }
+            Err(err) => {
+                errors.push(err);
+                (None, None)
+            }
+        },
+        None => (None, None),
     };
 
-    match load_launcher_toml(&launcher_path) {
-        Ok(table) => {
-            let canonical = fs::canonicalize(&launcher_path).unwrap_or(launcher_path);
-            (Some(canonical), Some(table))
-        }
-        Err(err) => {
-            errors.push(err);
-            (None, None)
+    let mut inline_entries = BTreeMap::new();
+    let mut inline_chords = HashSet::new();
+    if let Some(ref launcher) = config.launcher {
+        for (chord, spec) in &launcher.apps {
+            if chord.trim().is_empty() {
+                errors.push(ConfigError::InvalidLauncherEntry {
+                    path: root_path.to_path_buf(),
+                    chord: chord.clone(),
+                    message: "chord key must not be empty".to_string(),
+                });
+                continue;
+            }
+            match spec.into_entry(chord, launcher.default_launch) {
+                Ok(entry) => {
+                    inline_chords.insert(chord.clone());
+                    inline_entries.insert(chord.clone(), entry);
+                }
+                Err(message) => {
+                    errors.push(ConfigError::InvalidLauncherEntry {
+                        path: root_path.to_path_buf(),
+                        chord: chord.clone(),
+                        message,
+                    });
+                }
+            }
         }
     }
+
+    let launcher_table = match base_table {
+        Some(mut table) => {
+            if !inline_entries.is_empty() {
+                // Remove external entries matching an inline chord even under alternate KeyCombo spelling.
+                let inline_combos: Vec<KeyCombo> = inline_entries
+                    .keys()
+                    .filter_map(|chord| KeyCombo::parse(chord).ok())
+                    .collect();
+                if !inline_combos.is_empty() {
+                    table.entries.retain(|existing_chord, _| {
+                        match KeyCombo::parse(existing_chord) {
+                            Ok(existing_combo) => !inline_combos.contains(&existing_combo),
+                            Err(_) => true,
+                        }
+                    });
+                }
+                for (chord, entry) in inline_entries {
+                    table.entries.insert(chord, entry);
+                }
+            }
+            Some(table)
+        }
+        None => {
+            if inline_entries.is_empty() {
+                None
+            } else {
+                let default_launch = config
+                    .launcher
+                    .as_ref()
+                    .map(|l| l.default_launch)
+                    .unwrap_or_default();
+                Some(LauncherTable {
+                    default_launch,
+                    entries: inline_entries,
+                })
+            }
+        }
+    };
+
+    (launcher_file, launcher_table, inline_chords)
 }

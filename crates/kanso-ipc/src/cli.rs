@@ -35,6 +35,9 @@ pub enum MsgCommand {
     /// Query compositor and IPC protocol version.
     #[command(visible_alias = "version")]
     GetVersion,
+    /// Query compositor lock, DPMS, caffeine, and output mode status.
+    #[command(visible_alias = "status")]
+    GetStatus,
     /// List outputs and their geometry/DPMS state.
     #[command(visible_alias = "outputs")]
     GetOutputs,
@@ -60,8 +63,14 @@ pub enum MsgCommand {
     ToggleMaximize,
     /// Toggle fullscreen on the focused window.
     ToggleFullscreen,
+    /// Restore the most recently minimized window.
+    UnminimizeLast,
     /// Switch to the most recently used previous window.
     MruPingPong,
+    /// Step forward through MRU windows.
+    NextWindow,
+    /// Step backward through MRU windows.
+    PreviousWindow,
     /// Switch active workspace (1-based).
     GoToWorkspace { workspace: u8 },
     /// Move the focused window to another workspace (1-based).
@@ -85,6 +94,25 @@ pub enum MsgCommand {
         #[arg(action = clap::ArgAction::Set, value_parser = parse_on_off, value_name = "on|off")]
         enabled: Option<bool>,
     },
+    /// Lock the session immediately (`--now` skips the fade timer).
+    Lock {
+        #[arg(long = "now")]
+        skip_fade: bool,
+    },
+    /// Focus, cycle, toggle, or launch an application using Kanso's built-in launcher.
+    LaunchApp {
+        /// Candidate name or fallback chain (e.g. `"Brave || Brave Browser"`).
+        chain: String,
+        /// Override launch mode to `confirm` (press twice within timeout to launch).
+        #[arg(long, conflicts_with_all = ["always", "never"])]
+        confirm: bool,
+        /// Override launch mode to `always` (launch immediately if not running).
+        #[arg(long, conflicts_with_all = ["confirm", "never"])]
+        always: bool,
+        /// Override launch mode to `never` (focus/cycle existing windows only).
+        #[arg(long, conflicts_with_all = ["confirm", "always"])]
+        never: bool,
+    },
     /// Reload configuration atomically.
     #[command(visible_alias = "reload")]
     ReloadConfig,
@@ -99,6 +127,7 @@ impl MsgCommand {
     pub fn into_request(self) -> Request {
         match self {
             Self::GetVersion => Request::GetVersion,
+            Self::GetStatus => Request::GetStatus,
             Self::GetOutputs => Request::GetOutputs,
             Self::GetWindows => Request::GetWindows,
             Self::GetWorkspaces => Request::GetWorkspaces,
@@ -108,7 +137,10 @@ impl MsgCommand {
             Self::SnapWindow { edge } => Request::SnapWindow { edge },
             Self::ToggleMaximize => Request::ToggleMaximize,
             Self::ToggleFullscreen => Request::ToggleFullscreen,
+            Self::UnminimizeLast => Request::UnminimizeLast,
             Self::MruPingPong => Request::MruPingPong,
+            Self::NextWindow => Request::NextWindow,
+            Self::PreviousWindow => Request::PreviousWindow,
             Self::GoToWorkspace { workspace } => Request::GoToWorkspace { workspace },
             Self::SendToWorkspace { workspace, follow } => {
                 Request::SendToWorkspace { workspace, follow }
@@ -116,6 +148,33 @@ impl MsgCommand {
             Self::SetOutputMode { mode } => Request::SetOutputMode { mode },
             Self::SetDpms { enabled } => Request::SetDpms { enabled },
             Self::SetCaffeine { enabled } => Request::SetCaffeine { enabled },
+            Self::Lock { skip_fade } => Request::Lock { skip_fade },
+            Self::LaunchApp {
+                chain,
+                confirm,
+                always,
+                never,
+            } => {
+                let candidates = chain
+                    .split("||")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                let launch_mode = if confirm {
+                    Some("confirm".to_string())
+                } else if always {
+                    Some("always".to_string())
+                } else if never {
+                    Some("never".to_string())
+                } else {
+                    None
+                };
+                Request::LaunchApp {
+                    candidates,
+                    launch_mode,
+                }
+            }
             Self::ReloadConfig => Request::ReloadConfig,
             Self::Quit => Request::Quit,
             Self::Subscribe => Request::Subscribe,
@@ -147,6 +206,17 @@ pub fn format_response(response: &Response, json: bool) -> Result<String, IpcErr
             kanso_version,
         } => {
             let _ = write!(out, "kanso {kanso_version} (ipc v{protocol_version})");
+        }
+        Response::Status {
+            locked,
+            dpms_on,
+            caffeine,
+            output_mode,
+        } => {
+            let _ = write!(
+                out,
+                "locked={locked} dpms_on={dpms_on} caffeine={caffeine} output_mode={output_mode}"
+            );
         }
         Response::Outputs { outputs } => {
             if outputs.is_empty() {

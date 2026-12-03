@@ -16,13 +16,18 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use kanso_ipc::{Event, EventStream, IpcClient, IpcError, Request, Response, PROTOCOL_VERSION};
-use tempfile::TempDir;
-use wayland_client::protocol::{
-    wl_buffer, wl_compositor, wl_output, wl_registry, wl_shm, wl_shm_pool, wl_surface,
+use kanso_ipc::{
+    Event, EventStream, IpcClient, IpcError, Request, Response, WindowInfo, PROTOCOL_VERSION,
 };
-use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, QueueHandle, WEnum};
+use tempfile::TempDir;
+use wayland_client::backend::ObjectId;
+use wayland_client::protocol::{
+    wl_buffer, wl_compositor, wl_keyboard, wl_output, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+    wl_surface,
+};
+use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_frame_v1, zwlr_screencopy_manager_v1,
 };
@@ -42,6 +47,7 @@ const REQUIRED_GLOBALS: &[&str] = &[
     "zwp_text_input_manager_v3",
     "zwp_input_method_manager_v2",
     "zwp_virtual_keyboard_manager_v1",
+    "zwp_pointer_gestures_v1",
     "zwlr_foreign_toplevel_manager_v1",
     "zwlr_data_control_manager_v1",
     "zwlr_screencopy_manager_v1",
@@ -178,6 +184,10 @@ struct HeadlessCompositor {
 
 impl HeadlessCompositor {
     fn spawn(initial_config: &str) -> Result<Self> {
+        Self::spawn_with_env(initial_config, &[])
+    }
+
+    fn spawn_with_env(initial_config: &str, extra_env: &[(&str, &str)]) -> Result<Self> {
         let bin = find_or_build_kanso_binary();
         let runtime_dir = tempfile::Builder::new()
             .prefix("kanso-e2e-")
@@ -195,15 +205,19 @@ impl HeadlessCompositor {
             .try_clone()
             .context("clone compositor log handle")?;
 
-        let child = Command::new(bin)
-            .args(["--headless", "--config"])
+        let mut cmd = Command::new(bin);
+        cmd.args(["--headless", "--config"])
             .arg(&config_path)
             .env("XDG_RUNTIME_DIR", runtime_dir.path())
             .env_remove("WAYLAND_DISPLAY")
             .env_remove("KANSO_SOCKET")
             .env_remove("DISPLAY")
             .stdout(Stdio::from(stdout_file))
-            .stderr(Stdio::from(stderr_file))
+            .stderr(Stdio::from(stderr_file));
+        for &(key, value) in extra_env {
+            cmd.env(key, value);
+        }
+        let child = cmd
             .spawn()
             .with_context(|| format!("spawn headless compositor `{}`", bin.display()))?;
 
@@ -423,9 +437,29 @@ struct TestWindow {
     toplevel: xdg_toplevel::XdgToplevel,
     configured: bool,
     closed: bool,
+    configure_events: Vec<(i32, i32, Vec<u32>)>,
     shm_file: Option<File>,
     pool: Option<wl_shm_pool::WlShmPool>,
     buffer: Option<wl_buffer::WlBuffer>,
+}
+
+fn create_1x1_argb_buffer<D>(
+    shm: &wl_shm::WlShm,
+    qh: &QueueHandle<D>,
+) -> (File, wl_shm_pool::WlShmPool, wl_buffer::WlBuffer)
+where
+    D: Dispatch<wl_shm_pool::WlShmPool, ()> + Dispatch<wl_buffer::WlBuffer, ()> + 'static,
+{
+    let mut file = tempfile::tempfile().expect("create shm tempfile");
+    file.write_all(&[0u8; 4]).expect("write 1x1 ARGB pixel");
+    file.flush().expect("flush shm tempfile");
+    let pool = shm.create_pool(file.as_fd(), 4, qh, ());
+    let buffer = pool.create_buffer(0, 1, 1, 4, wl_shm::Format::Argb8888, qh, ());
+    (file, pool, buffer)
+}
+
+fn has_toplevel_state(states: &[u32], target: xdg_toplevel::State) -> bool {
+    states.contains(&u32::from(target))
 }
 
 struct XdgClientState {
@@ -477,6 +511,7 @@ impl XdgClientState {
             toplevel,
             configured: false,
             closed: false,
+            configure_events: Vec::new(),
             shm_file: None,
             pool: None,
             buffer: None,
@@ -571,11 +606,7 @@ impl Dispatch<xdg_surface::XdgSurface, usize> for XdgClientState {
             }
             xdg_surface.ack_configure(serial);
             if win.buffer.is_none() {
-                let mut file = tempfile::tempfile().expect("create shm tempfile");
-                file.write_all(&[0u8; 4]).expect("write 1x1 ARGB pixel");
-                file.flush().expect("flush shm tempfile");
-                let pool = shm.create_pool(file.as_fd(), 4, qh, ());
-                let buffer = pool.create_buffer(0, 1, 1, 4, wl_shm::Format::Argb8888, qh, ());
+                let (file, pool, buffer) = create_1x1_argb_buffer(&shm, qh);
                 win.surface.attach(Some(&buffer), 0, 0);
                 win.surface.damage(0, 0, 1, 1);
                 win.shm_file = Some(file);
@@ -597,16 +628,242 @@ impl Dispatch<xdg_toplevel::XdgToplevel, usize> for XdgClientState {
         conn: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let xdg_toplevel::Event::Close = event {
-            if let Some(win) = state.windows.get_mut(*idx) {
-                if !win.closed {
-                    win.closed = true;
-                    win.toplevel.destroy();
-                    win.xdg_surface.destroy();
-                    win.surface.destroy();
-                    let _ = conn.flush();
+        match event {
+            xdg_toplevel::Event::Configure {
+                width,
+                height,
+                states,
+            } => {
+                if let Some(win) = state.windows.get_mut(*idx) {
+                    let parsed_states = states
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|chunk| u32::from_le_bytes(*chunk))
+                        .collect();
+                    win.configure_events.push((width, height, parsed_states));
                 }
             }
+            xdg_toplevel::Event::Close => {
+                if let Some(win) = state.windows.get_mut(*idx) {
+                    if !win.closed {
+                        win.closed = true;
+                        win.toplevel.destroy();
+                        win.xdg_surface.destroy();
+                        win.surface.destroy();
+                        let _ = conn.flush();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn wait_for_mapped_windows(
+    ipc: &mut IpcClient,
+    event_queue: &mut EventQueue<XdgClientState>,
+    state: &mut XdgClientState,
+    expected_count: usize,
+) -> Result<Vec<WindowInfo>> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        event_queue.roundtrip(state)?;
+        if let Response::Windows { windows } = ipc.send(&Request::GetWindows)? {
+            if windows.len() == expected_count {
+                return Ok(windows);
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let current = ipc.send(&Request::GetWindows)?;
+    bail!("timed out waiting for {expected_count} mapped windows; last GetWindows={current:?}");
+}
+
+fn find_window_id_by_title(windows: &[WindowInfo], title: &str) -> Result<u64> {
+    windows
+        .iter()
+        .find(|w| w.title == title)
+        .map(|w| w.id)
+        .with_context(|| format!("missing window with title `{title}`"))
+}
+
+fn focused_window_id(ipc: &mut IpcClient) -> Result<Option<u64>> {
+    match ipc.send(&Request::GetFocusedWindow)? {
+        Response::FocusedWindow { window } => Ok(window.map(|w| w.id)),
+        other => bail!("expected Response::FocusedWindow, got {other:?}"),
+    }
+}
+
+fn focus_window_and_wait(
+    ipc: &mut IpcClient,
+    events: &mut EventStream,
+    event_queue: &mut EventQueue<XdgClientState>,
+    state: &mut XdgClientState,
+    target_id: u64,
+) -> Result<()> {
+    let already_focused = focused_window_id(ipc)? == Some(target_id);
+    assert_eq!(
+        ipc.send(&Request::FocusWindow { id: target_id })?,
+        Response::Ok
+    );
+    event_queue.roundtrip(state)?;
+    if !already_focused {
+        wait_for_event(
+            events,
+            Duration::from_secs(5),
+            &format!("WindowFocusChanged({target_id})"),
+            |ev| matches!(ev, Event::WindowFocusChanged { id: Some(id), .. } if *id == target_id),
+        )?;
+    }
+    assert_eq!(
+        focused_window_id(ipc)?,
+        Some(target_id),
+        "expected focused window {target_id}"
+    );
+    Ok(())
+}
+
+struct LayerShellClientState {
+    compositor: Option<wl_compositor::WlCompositor>,
+    shm: Option<wl_shm::WlShm>,
+    output: Option<wl_output::WlOutput>,
+    seat: Option<wl_seat::WlSeat>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
+    layer_configures: Vec<(u32, u32, u32)>,
+    layer_closed: bool,
+    keyboard_enters: Vec<ObjectId>,
+    current_keyboard_focus: Option<ObjectId>,
+}
+
+impl LayerShellClientState {
+    fn new() -> Self {
+        Self {
+            compositor: None,
+            shm: None,
+            output: None,
+            seat: None,
+            keyboard: None,
+            layer_shell: None,
+            layer_configures: Vec::new(),
+            layer_closed: false,
+            keyboard_enters: Vec::new(),
+            current_keyboard_focus: None,
+        }
+    }
+}
+
+delegate_noop!(LayerShellClientState: ignore wl_compositor::WlCompositor);
+delegate_noop!(LayerShellClientState: ignore wl_shm::WlShm);
+delegate_noop!(LayerShellClientState: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(LayerShellClientState: ignore wl_buffer::WlBuffer);
+delegate_noop!(LayerShellClientState: ignore wl_surface::WlSurface);
+delegate_noop!(LayerShellClientState: ignore wl_output::WlOutput);
+delegate_noop!(LayerShellClientState: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
+
+impl Dispatch<wl_registry::WlRegistry, ()> for LayerShellClientState {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match interface.as_str() {
+                "wl_compositor" => {
+                    state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                }
+                "wl_shm" => {
+                    state.shm = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "wl_output" if state.output.is_none() => {
+                    state.output = Some(registry.bind(name, version.min(4), qh, ()));
+                }
+                "wl_seat" if state.seat.is_none() => {
+                    state.seat = Some(registry.bind(name, version.min(7), qh, ()));
+                }
+                "zwlr_layer_shell_v1" => {
+                    state.layer_shell = Some(registry.bind(name, version.min(4), qh, ()));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for LayerShellClientState {
+    fn event(
+        state: &mut Self,
+        seat: &wl_seat::WlSeat,
+        event: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities { capabilities } = event {
+            if let WEnum::Value(caps) = capabilities {
+                if caps.contains(wl_seat::Capability::Keyboard) && state.keyboard.is_none() {
+                    state.keyboard = Some(seat.get_keyboard(qh, ()));
+                }
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for LayerShellClientState {
+    fn event(
+        state: &mut Self,
+        _: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_keyboard::Event::Enter { surface, .. } => {
+                let id = surface.id();
+                state.keyboard_enters.push(id.clone());
+                state.current_keyboard_focus = Some(id);
+            }
+            wl_keyboard::Event::Leave { surface, .. } => {
+                if state.current_keyboard_focus.as_ref() == Some(&surface.id()) {
+                    state.current_keyboard_focus = None;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for LayerShellClientState {
+    fn event(
+        state: &mut Self,
+        _: &zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
+        event: zwlr_layer_surface_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_layer_surface_v1::Event::Configure {
+                serial,
+                width,
+                height,
+            } => {
+                state.layer_configures.push((serial, width, height));
+            }
+            zwlr_layer_surface_v1::Event::Closed => {
+                state.layer_closed = true;
+            }
+            _ => {}
         }
     }
 }
@@ -1402,6 +1659,537 @@ fn headless_screencopy_captures_frame() -> Result<()> {
     );
     oob_frame.destroy();
 
+    drop(event_queue);
+    drop(conn);
+
+    let status = compositor.quit_and_wait()?;
+    assert!(status.success(), "expected clean exit 0, got {status}");
+    Ok(())
+}
+
+#[test]
+fn headless_toplevel_receives_configure_sizes_for_snap_maximize_fullscreen_and_restore(
+) -> Result<()> {
+    let compositor = HeadlessCompositor::spawn(&minimal_headless_config(0))?;
+    let mut ipc = compositor.connect_ipc()?;
+
+    let conn = compositor.connect_wayland()?;
+    let mut event_queue: EventQueue<XdgClientState> = conn.new_event_queue();
+    let qh = event_queue.handle();
+    let mut state = XdgClientState::new();
+    let _registry = conn.display().get_registry(&qh, ());
+    event_queue.roundtrip(&mut state)?;
+
+    let idx = state.spawn_window(&mut event_queue, "org.kanso.test.resize", "Resize Test")?;
+    let mapped = wait_for_mapped_windows(&mut ipc, &mut event_queue, &mut state, 1)?;
+    assert_eq!(mapped[0].app_id, "org.kanso.test.resize");
+    event_queue.roundtrip(&mut state)?;
+
+    let send_and_capture = |ipc: &mut IpcClient,
+                            eq: &mut EventQueue<XdgClientState>,
+                            st: &mut XdgClientState,
+                            req: Request,
+                            label: &str|
+     -> Result<(i32, i32, Vec<u32>)> {
+        st.windows[idx].configure_events.clear();
+        assert_eq!(ipc.send(&req)?, Response::Ok);
+        eq.roundtrip(st)?;
+        eq.roundtrip(st)?;
+        st.windows[idx]
+            .configure_events
+            .last()
+            .cloned()
+            .with_context(|| format!("expected xdg_toplevel::configure event after {label}"))
+    };
+
+    // 1) Snap left -> logical half of HEADLESS-1 (1536x864 -> 768x864) + TiledLeft.
+    let (snap_w, snap_h, snap_states) = send_and_capture(
+        &mut ipc,
+        &mut event_queue,
+        &mut state,
+        Request::SnapWindow {
+            edge: "left".to_owned(),
+        },
+        "SnapWindow(left)",
+    )?;
+    assert!(
+        snap_w > 0 && snap_h > 0 && snap_w < 1536,
+        "expected left-snapped configure width in (0, 1536) and height > 0, got {snap_w}x{snap_h}"
+    );
+    assert_eq!((snap_w, snap_h), (768, 864));
+    assert!(
+        has_toplevel_state(&snap_states, xdg_toplevel::State::TiledLeft),
+        "expected TiledLeft state after SnapWindow(left), got {snap_states:?}"
+    );
+
+    // 2) ToggleMaximize on -> 1536x864 + Maximized.
+    let (max_w, max_h, max_states) = send_and_capture(
+        &mut ipc,
+        &mut event_queue,
+        &mut state,
+        Request::ToggleMaximize,
+        "ToggleMaximize(on)",
+    )?;
+    assert_eq!((max_w, max_h), (1536, 864));
+    assert!(
+        has_toplevel_state(&max_states, xdg_toplevel::State::Maximized),
+        "expected Maximized state after ToggleMaximize(on), got {max_states:?}"
+    );
+
+    // 3) ToggleMaximize off -> restores snapped pre-max size (< 1536, non-zero) with Maximized unset.
+    let (unmax_w, unmax_h, unmax_states) = send_and_capture(
+        &mut ipc,
+        &mut event_queue,
+        &mut state,
+        Request::ToggleMaximize,
+        "ToggleMaximize(off)",
+    )?;
+    assert!(
+        unmax_w > 0 && unmax_w < 1536 && unmax_h > 0,
+        "expected restored configure size < 1536 and > 0 after unmaximize, got {unmax_w}x{unmax_h}"
+    );
+    assert!(
+        !has_toplevel_state(&unmax_states, xdg_toplevel::State::Maximized),
+        "expected Maximized unset after ToggleMaximize(off), got {unmax_states:?}"
+    );
+
+    // 4) ToggleFullscreen on -> 1536x864 + Fullscreen.
+    let (fs_w, fs_h, fs_states) = send_and_capture(
+        &mut ipc,
+        &mut event_queue,
+        &mut state,
+        Request::ToggleFullscreen,
+        "ToggleFullscreen(on)",
+    )?;
+    assert_eq!((fs_w, fs_h), (1536, 864));
+    assert!(
+        has_toplevel_state(&fs_states, xdg_toplevel::State::Fullscreen),
+        "expected Fullscreen state after ToggleFullscreen(on), got {fs_states:?}"
+    );
+
+    // 5) ToggleFullscreen off -> restores size (< 1536) with Fullscreen unset.
+    let (unfs_w, unfs_h, unfs_states) = send_and_capture(
+        &mut ipc,
+        &mut event_queue,
+        &mut state,
+        Request::ToggleFullscreen,
+        "ToggleFullscreen(off)",
+    )?;
+    assert!(
+        unfs_w > 0 && unfs_w < 1536 && unfs_h > 0,
+        "expected restored configure size < 1536 and > 0 after unfullscreen, got {unfs_w}x{unfs_h}"
+    );
+    assert!(
+        !has_toplevel_state(&unfs_states, xdg_toplevel::State::Fullscreen),
+        "expected Fullscreen unset after ToggleFullscreen(off), got {unfs_states:?}"
+    );
+
+    drop(ipc);
+    drop(event_queue);
+    drop(conn);
+
+    let status = compositor.quit_and_wait()?;
+    assert!(status.success(), "expected clean exit 0, got {status}");
+    Ok(())
+}
+
+#[test]
+fn headless_layer_shell_zero_size_full_edge_and_exclusive_keyboard_focus() -> Result<()> {
+    let compositor = HeadlessCompositor::spawn(&minimal_headless_config(0))?;
+    let conn = compositor.connect_wayland()?;
+    let mut event_queue: EventQueue<LayerShellClientState> = conn.new_event_queue();
+    let qh = event_queue.handle();
+
+    let mut state = LayerShellClientState::new();
+    let _registry = conn.display().get_registry(&qh, ());
+    event_queue.roundtrip(&mut state)?;
+    for _ in 0..10 {
+        event_queue.roundtrip(&mut state)?;
+        if state.keyboard.is_some() {
+            break;
+        }
+    }
+    event_queue.roundtrip(&mut state)?;
+
+    let wl_comp = state
+        .compositor
+        .as_ref()
+        .context("wl_compositor global missing")?
+        .clone();
+    let shm = state.shm.as_ref().context("wl_shm global missing")?.clone();
+    let output = state
+        .output
+        .as_ref()
+        .context("wl_output global missing")?
+        .clone();
+    let layer_shell = state
+        .layer_shell
+        .as_ref()
+        .context("zwlr_layer_shell_v1 global missing")?
+        .clone();
+    anyhow::ensure!(
+        state.seat.is_some() && state.keyboard.is_some(),
+        "wl_seat did not advertise Keyboard capability"
+    );
+
+    let surface = wl_comp.create_surface(&qh, ());
+    let layer_surface = layer_shell.get_layer_surface(
+        &surface,
+        Some(&output),
+        zwlr_layer_shell_v1::Layer::Overlay,
+        "kanso-e2e-layer".to_owned(),
+        &qh,
+        (),
+    );
+    layer_surface.set_size(0, 0);
+    layer_surface.set_anchor(
+        zwlr_layer_surface_v1::Anchor::Top
+            | zwlr_layer_surface_v1::Anchor::Bottom
+            | zwlr_layer_surface_v1::Anchor::Left
+            | zwlr_layer_surface_v1::Anchor::Right,
+    );
+    layer_surface
+        .set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive);
+    surface.commit();
+
+    for _ in 0..20 {
+        event_queue.roundtrip(&mut state)?;
+        if !state.layer_configures.is_empty() || state.layer_closed {
+            break;
+        }
+    }
+    assert!(
+        !state.layer_closed,
+        "layer surface unexpectedly closed before configure"
+    );
+    assert!(
+        !state.layer_configures.is_empty(),
+        "layer surface did not receive initial configure event"
+    );
+
+    let (_, first_w, first_h) = state.layer_configures[0];
+    assert_eq!(
+        (first_w, first_h),
+        (1536, 864),
+        "expected FIRST layer configure to have non-zero HEADLESS-1 logical dimensions 1536x864, got {first_w}x{first_h}"
+    );
+
+    let (ack_serial, _, _) = *state
+        .layer_configures
+        .last()
+        .context("missing layer_surface configure")?;
+    layer_surface.ack_configure(ack_serial);
+    let (shm_file, pool, buffer) = create_1x1_argb_buffer(&shm, &qh);
+    surface.attach(Some(&buffer), 0, 0);
+    surface.damage(0, 0, 1, 1);
+    surface.commit();
+
+    let layer_surf_id = surface.id();
+    for _ in 0..20 {
+        event_queue.roundtrip(&mut state)?;
+        if state.keyboard_enters.contains(&layer_surf_id) {
+            break;
+        }
+    }
+    assert!(
+        state.keyboard_enters.contains(&layer_surf_id),
+        "expected wl_keyboard::Event::Enter targeting exclusive layer surface ({layer_surf_id:?}); enters={:?}",
+        state.keyboard_enters
+    );
+    assert_eq!(
+        state.current_keyboard_focus.as_ref(),
+        Some(&layer_surf_id),
+        "expected active keyboard focus on exclusive layer surface"
+    );
+
+    layer_surface.destroy();
+    surface.destroy();
+    buffer.destroy();
+    pool.destroy();
+    drop(shm_file);
+    event_queue.roundtrip(&mut state)?;
+
+    drop(event_queue);
+    drop(conn);
+
+    let status = compositor.quit_and_wait()?;
+    assert!(status.success(), "expected clean exit 0, got {status}");
+    Ok(())
+}
+
+#[test]
+fn headless_next_prev_window_cycles_three_windows_get_status_and_app_id_updates() -> Result<()> {
+    let compositor = HeadlessCompositor::spawn(&minimal_headless_config(0))?;
+    let mut events = compositor.connect_ipc()?.subscribe()?;
+    let mut ipc = compositor.connect_ipc()?;
+
+    let conn = compositor.connect_wayland()?;
+    let mut event_queue: EventQueue<XdgClientState> = conn.new_event_queue();
+    let qh = event_queue.handle();
+    let mut state = XdgClientState::new();
+    let _registry = conn.display().get_registry(&qh, ());
+    event_queue.roundtrip(&mut state)?;
+
+    let idx_a = state.spawn_window(&mut event_queue, "org.kanso.placeholder", "Window A")?;
+    let _idx_b = state.spawn_window(&mut event_queue, "org.kanso.placeholder", "Window B")?;
+    let _idx_c = state.spawn_window(&mut event_queue, "org.kanso.placeholder", "Window C")?;
+
+    let windows = wait_for_mapped_windows(&mut ipc, &mut event_queue, &mut state, 3)?;
+    let id_a = find_window_id_by_title(&windows, "Window A")?;
+    let id_b = find_window_id_by_title(&windows, "Window B")?;
+    let id_c = find_window_id_by_title(&windows, "Window C")?;
+
+    // Dynamic `set_app_id` persists in compositor state.
+    state.windows[idx_a]
+        .toplevel
+        .set_app_id("org.kanso.dynamic.updated".to_owned());
+    event_queue.roundtrip(&mut state)?;
+    match ipc.send(&Request::GetWindows)? {
+        Response::Windows { windows: updated } => {
+            let win_a = updated
+                .iter()
+                .find(|w| w.id == id_a)
+                .context("missing window A after app_id update")?;
+            assert_eq!(win_a.app_id, "org.kanso.dynamic.updated");
+        }
+        other => bail!("expected Response::Windows after set_app_id, got {other:?}"),
+    }
+
+    // `GetStatus` reflects initial state and caffeine updates.
+    match ipc.send(&Request::GetStatus)? {
+        Response::Status {
+            locked,
+            dpms_on,
+            caffeine,
+            output_mode,
+        } => {
+            assert!(!locked);
+            assert!(dpms_on);
+            assert!(!caffeine);
+            assert_eq!(output_mode, "extend");
+        }
+        other => bail!("expected Response::Status, got {other:?}"),
+    }
+    assert_eq!(
+        ipc.send(&Request::SetCaffeine {
+            enabled: Some(true),
+        })?,
+        Response::Ok
+    );
+    match ipc.send(&Request::GetStatus)? {
+        Response::Status { caffeine, .. } => assert!(caffeine, "expected caffeine=true"),
+        other => bail!("expected Response::Status after SetCaffeine(true), got {other:?}"),
+    }
+
+    // Focus A, then B, then C -> MRU is [C, B, A].
+    focus_window_and_wait(&mut ipc, &mut events, &mut event_queue, &mut state, id_a)?;
+    focus_window_and_wait(&mut ipc, &mut events, &mut event_queue, &mut state, id_b)?;
+    focus_window_and_wait(&mut ipc, &mut events, &mut event_queue, &mut state, id_c)?;
+
+    // NextWindow 3x visits C -> B -> A -> C across all 3 distinct windows.
+    let mut forward_visited = Vec::with_capacity(3);
+    for expected in [id_b, id_a, id_c] {
+        assert_eq!(ipc.send(&Request::NextWindow)?, Response::Ok);
+        event_queue.roundtrip(&mut state)?;
+        let focused = focused_window_id(&mut ipc)?.context("expected focused window")?;
+        assert_eq!(
+            focused, expected,
+            "NextWindow expected {expected} in C -> B -> A -> C sequence, got {focused}"
+        );
+        forward_visited.push(focused);
+    }
+    assert_eq!(forward_visited, [id_b, id_a, id_c]);
+
+    // PreviousWindow reverses traversal back through C -> A -> B -> C.
+    let mut reverse_visited = Vec::with_capacity(3);
+    for expected in [id_a, id_b, id_c] {
+        assert_eq!(ipc.send(&Request::PreviousWindow)?, Response::Ok);
+        event_queue.roundtrip(&mut state)?;
+        let focused = focused_window_id(&mut ipc)?.context("expected focused window")?;
+        assert_eq!(
+            focused, expected,
+            "PreviousWindow expected {expected} in C -> A -> B -> C reverse sequence, got {focused}"
+        );
+        reverse_visited.push(focused);
+    }
+    assert_eq!(reverse_visited, [id_a, id_b, id_c]);
+
+    drop(events);
+    drop(ipc);
+    drop(event_queue);
+    drop(conn);
+
+    let status = compositor.quit_and_wait()?;
+    assert!(status.success(), "expected clean exit 0, got {status}");
+    Ok(())
+}
+
+#[test]
+fn headless_native_launcher_focus_cycle_toggle_and_confirm_launch() -> Result<()> {
+    let xdg_data_dir = tempfile::Builder::new()
+        .prefix("kanso-e2e-xdg-")
+        .tempdir()
+        .context("create temporary XDG_DATA_HOME")?;
+    let apps_dir = xdg_data_dir.path().join("applications");
+    fs::create_dir_all(&apps_dir).context("create applications dir")?;
+
+    let marker_file = xdg_data_dir.path().join("launched.txt");
+    let script_path = xdg_data_dir.path().join("launch-marker.sh");
+    let marker_escaped = marker_file.to_string_lossy().replace('\'', "'\\''");
+    fs::write(
+        &script_path,
+        format!("#!/bin/sh\nprintf 'launched\\n' > '{marker_escaped}'\n"),
+    )
+    .context("write launch-marker.sh")?;
+    fs::set_permissions(&script_path, PermissionsExt::from_mode(0o755))
+        .context("chmod 0755 launch-marker.sh")?;
+
+    let script_exec_escaped = script_path
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    let desktop_entry = format!(
+        "[Desktop Entry]\nType=Application\nName=Demo Marker\nNoDisplay=true\nExec=/bin/sh \"{script_exec_escaped}\"\n"
+    );
+    fs::write(apps_dir.join("demo-marker.desktop"), desktop_entry)
+        .context("write demo-marker.desktop")?;
+
+    let config = format!(
+        "{}\n[launcher]\ndefault_launch = \"confirm\"\nconfirm_timeout_ms = 2000\ntoggle_to_previous = true\nconfirm_notify = false\n",
+        minimal_headless_config(0)
+    );
+    let xdg_data_str = xdg_data_dir
+        .path()
+        .to_str()
+        .context("xdg_data_dir path is not valid UTF-8")?;
+    let compositor =
+        HeadlessCompositor::spawn_with_env(&config, &[("XDG_DATA_HOME", xdg_data_str)])?;
+
+    let mut events = compositor.connect_ipc()?.subscribe()?;
+    let mut ipc = compositor.connect_ipc()?;
+
+    let conn = compositor.connect_wayland()?;
+    let mut event_queue: EventQueue<XdgClientState> = conn.new_event_queue();
+    let qh = event_queue.handle();
+    let mut state = XdgClientState::new();
+    let _registry = conn.display().get_registry(&qh, ());
+    event_queue.roundtrip(&mut state)?;
+
+    state.spawn_window(&mut event_queue, "org.kanso.term", "Term 1")?;
+    state.spawn_window(&mut event_queue, "org.kanso.term", "Term 2")?;
+    state.spawn_window(&mut event_queue, "org.kanso.browser", "Browser 1")?;
+
+    let windows = wait_for_mapped_windows(&mut ipc, &mut event_queue, &mut state, 3)?;
+    let id_t1 = find_window_id_by_title(&windows, "Term 1")?;
+    let id_t2 = find_window_id_by_title(&windows, "Term 2")?;
+    let id_b1 = find_window_id_by_title(&windows, "Browser 1")?;
+
+    assert_eq!(
+        focused_window_id(&mut ipc)?,
+        Some(id_b1),
+        "expected last-mapped browser B1 to start focused"
+    );
+
+    // 1) LaunchApp focuses one of {T1, T2}.
+    assert_eq!(
+        ipc.send(&Request::LaunchApp {
+            candidates: vec!["org.kanso.term".into()],
+            launch_mode: Some("never".into()),
+        })?,
+        Response::Ok
+    );
+    event_queue.roundtrip(&mut state)?;
+    let first_term = focused_window_id(&mut ipc)?.context("expected focused terminal window")?;
+    assert!(
+        first_term == id_t1 || first_term == id_t2,
+        "expected focus on T1 ({id_t1}) or T2 ({id_t2}), got {first_term}"
+    );
+
+    // 2) Repeating LaunchApp cycles to the OTHER terminal window.
+    assert_eq!(
+        ipc.send(&Request::LaunchApp {
+            candidates: vec!["org.kanso.term".into()],
+            launch_mode: Some("never".into()),
+        })?,
+        Response::Ok
+    );
+    event_queue.roundtrip(&mut state)?;
+    let second_term = focused_window_id(&mut ipc)?.context("expected cycled terminal window")?;
+    assert!(
+        (second_term == id_t1 || second_term == id_t2) && second_term != first_term,
+        "expected cycle to other terminal != {first_term}, got {second_term}"
+    );
+
+    // 3) Focus single-window B1, then LaunchApp toggles back to previous MRU window.
+    focus_window_and_wait(&mut ipc, &mut events, &mut event_queue, &mut state, id_b1)?;
+    assert_eq!(
+        ipc.send(&Request::LaunchApp {
+            candidates: vec!["org.kanso.browser".into()],
+            launch_mode: Some("never".into()),
+        })?,
+        Response::Ok
+    );
+    event_queue.roundtrip(&mut state)?;
+    let toggled_id = focused_window_id(&mut ipc)?.context("expected toggled window")?;
+    assert_ne!(
+        toggled_id, id_b1,
+        "expected toggle_to_previous to switch focus away from B1 ({id_b1})"
+    );
+    assert_eq!(toggled_id, second_term);
+
+    // 4) 2s double-press `confirm` cold launch for "Demo Marker".
+    assert_eq!(
+        ipc.send(&Request::LaunchApp {
+            candidates: vec!["Demo Marker".into()],
+            launch_mode: Some("confirm".into()),
+        })?,
+        Response::Ok
+    );
+    let pending_ev = wait_for_event(
+        &mut events,
+        Duration::from_secs(5),
+        "LaunchConfirmPending(Demo Marker)",
+        |ev| matches!(ev, Event::LaunchConfirmPending { .. }),
+    )?;
+    match pending_ev {
+        Event::LaunchConfirmPending { app, timeout_ms } => {
+            assert_eq!(app, "Demo Marker");
+            assert_eq!(timeout_ms, 2000);
+        }
+        other => bail!("unexpected event: {other:?}"),
+    }
+    assert!(
+        !marker_file.exists(),
+        "marker file should not exist before second confirmation press"
+    );
+
+    // Second press within 2s confirms and executes demo-marker.desktop.
+    assert_eq!(
+        ipc.send(&Request::LaunchApp {
+            candidates: vec!["Demo Marker".into()],
+            launch_mode: Some("confirm".into()),
+        })?,
+        Response::Ok
+    );
+    let launch_deadline = Instant::now() + Duration::from_secs(3);
+    let mut launched = false;
+    while Instant::now() < launch_deadline {
+        if let Ok(contents) = fs::read_to_string(&marker_file) {
+            if contents.contains("launched") {
+                launched = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        launched,
+        "expected `{}` to appear with \"launched\" after second confirm press",
+        marker_file.display()
+    );
+
+    drop(events);
+    drop(ipc);
     drop(event_queue);
     drop(conn);
 

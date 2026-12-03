@@ -176,6 +176,7 @@ pub struct OutputsConfig {
     pub lid_closed_external_only: bool,
     pub scale_rules: Vec<ScaleRuleConfig>,
     pub before_wake_hook: Option<String>,
+    pub on_external_connected_cmd: Option<String>,
     pub state_file: Option<String>,
     pub launcher_file: Option<String>,
 }
@@ -196,6 +197,7 @@ impl Default for OutputsConfig {
                 },
             ],
             before_wake_hook: None,
+            on_external_connected_cmd: None,
             state_file: None,
             launcher_file: None,
         }
@@ -219,7 +221,9 @@ pub struct IdleConfig {
     pub blank_secs: u64,
     pub suspend_secs: u64,
     pub lock_cmd: Option<String>,
+    pub fade_cmd: Option<String>,
     pub suspend_cmd: Option<String>,
+    pub caffeine_inhibit_logind: bool,
 }
 
 impl Default for IdleConfig {
@@ -230,7 +234,9 @@ impl Default for IdleConfig {
             blank_secs: 3610,
             suspend_secs: 3620,
             lock_cmd: None,
+            fade_cmd: None,
             suspend_cmd: None,
+            caffeine_inhibit_logind: true,
         }
     }
 }
@@ -294,8 +300,8 @@ pub struct KeybindConfig {
 }
 
 /// Action executed by a keybind.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ActionConfig {
     Exec(Vec<String>),
     ExecShell(String),
@@ -303,6 +309,7 @@ pub enum ActionConfig {
     ToggleMaximize,
     ToggleFullscreen,
     Minimize,
+    UnminimizeLast,
     ToggleAlwaysOnTop,
     Snap {
         edge: EdgeConfig,
@@ -311,12 +318,18 @@ pub enum ActionConfig {
     NextWindow,
     PreviousWindow,
     GoToWorkspace(u8),
+    NextWorkspace,
+    PreviousWorkspace,
     SendToWorkspace {
         workspace: u8,
         #[serde(default)]
         follow: bool,
     },
     SetOutputMode(OutputModeConfig),
+    Lock {
+        #[serde(default)]
+        skip_fade: bool,
+    },
     ReloadConfig,
     Quit,
     ToggleCaffeine,
@@ -325,6 +338,121 @@ pub enum ActionConfig {
         #[serde(default)]
         launch_mode: LaunchMode,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum RawActionConfig {
+    Exec(Vec<String>),
+    ExecShell(String),
+    Close,
+    ToggleMaximize,
+    ToggleFullscreen,
+    Minimize,
+    UnminimizeLast,
+    ToggleAlwaysOnTop,
+    Snap {
+        edge: EdgeConfig,
+    },
+    MruPingPong,
+    NextWindow,
+    PreviousWindow,
+    GoToWorkspace(u8),
+    NextWorkspace,
+    PreviousWorkspace,
+    SendToWorkspace {
+        workspace: u8,
+        #[serde(default)]
+        follow: bool,
+    },
+    SetOutputMode(OutputModeConfig),
+    Lock {
+        #[serde(default)]
+        skip_fade: bool,
+    },
+    ReloadConfig,
+    Quit,
+    ToggleCaffeine,
+    LaunchApp {
+        candidates: Vec<String>,
+        #[serde(default)]
+        launch_mode: LaunchMode,
+    },
+}
+
+impl From<RawActionConfig> for ActionConfig {
+    fn from(raw: RawActionConfig) -> Self {
+        match raw {
+            RawActionConfig::Exec(argv) => Self::Exec(argv),
+            RawActionConfig::ExecShell(cmd) => Self::ExecShell(cmd),
+            RawActionConfig::Close => Self::Close,
+            RawActionConfig::ToggleMaximize => Self::ToggleMaximize,
+            RawActionConfig::ToggleFullscreen => Self::ToggleFullscreen,
+            RawActionConfig::Minimize => Self::Minimize,
+            RawActionConfig::UnminimizeLast => Self::UnminimizeLast,
+            RawActionConfig::ToggleAlwaysOnTop => Self::ToggleAlwaysOnTop,
+            RawActionConfig::Snap { edge } => Self::Snap { edge },
+            RawActionConfig::MruPingPong => Self::MruPingPong,
+            RawActionConfig::NextWindow => Self::NextWindow,
+            RawActionConfig::PreviousWindow => Self::PreviousWindow,
+            RawActionConfig::GoToWorkspace(ws) => Self::GoToWorkspace(ws),
+            RawActionConfig::NextWorkspace => Self::NextWorkspace,
+            RawActionConfig::PreviousWorkspace => Self::PreviousWorkspace,
+            RawActionConfig::SendToWorkspace { workspace, follow } => {
+                Self::SendToWorkspace { workspace, follow }
+            }
+            RawActionConfig::SetOutputMode(mode) => Self::SetOutputMode(mode),
+            RawActionConfig::Lock { skip_fade } => Self::Lock { skip_fade },
+            RawActionConfig::ReloadConfig => Self::ReloadConfig,
+            RawActionConfig::Quit => Self::Quit,
+            RawActionConfig::ToggleCaffeine => Self::ToggleCaffeine,
+            RawActionConfig::LaunchApp {
+                candidates,
+                launch_mode,
+            } => Self::LaunchApp {
+                candidates,
+                launch_mode,
+            },
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ActionConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ActionVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ActionVisitor {
+            type Value = ActionConfig;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an action name string or action table")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                if value == "lock" {
+                    return Ok(ActionConfig::Lock { skip_fade: false });
+                }
+                RawActionConfig::deserialize(serde::de::value::StrDeserializer::new(value))
+                    .map(ActionConfig::from)
+            }
+
+            fn visit_map<M>(self, map: M) -> Result<Self::Value, M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                RawActionConfig::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(ActionConfig::from)
+            }
+        }
+
+        deserializer.deserialize_any(ActionVisitor)
+    }
 }
 
 /// `[[window_rule]]` entry.

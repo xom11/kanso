@@ -58,9 +58,17 @@ scale_rules = [
     { min_width = 0, scale = 1.25 },
 ]
 
-# Optional executable hook invoked prior to display wake and persisted state file.
+# Optional executable hook invoked prior to display wake:
+#   exit 0       -> allow display wake (normal resume)
+#   non-zero     -> suppress wake as spurious (keeps displays off)
 # before_wake_hook = "~/.local/bin/kanso-before-wake"
+#
+# Optional shell/executable command run when an external display is connected.
+# on_external_connected_cmd = "~/.local/bin/kanso-on-external-connected"
+#
+# Optional JSON file persisting output policy/mode state across restarts.
 # state_file = "~/.local/state/kanso/outputs.json"
+#
 # Optional alternative location to `[launcher].file`:
 # launcher_file = "launch-app.toml"
 
@@ -70,7 +78,11 @@ lock_secs = 3600
 blank_secs = 3610
 suspend_secs = 3620
 lock_cmd = "hyprlock"
+# Optional command run briefly before locking to dim/fade displays (skipped when `lock.skip_fade = true`).
+# fade_cmd = "brightnessctl -s set 10%"
 suspend_cmd = "systemctl suspend"
+# Also inhibit systemd-logind idle sleep while caffeine mode is active.
+caffeine_inhibit_logind = true
 
 [hardware]
 # Ordered list of DRM devices (accepts udev symlinks; primary render node first).
@@ -91,11 +103,22 @@ satellite = true
 binary = "xwayland-satellite"
 
 [launcher]
-# Point directly at an external `launch-app.toml` file (watched & hot-reloaded)
-# using `launch = "confirm" | "always" | "never"` and `"AppA || AppB"` chains.
+# Native built-in app launcher (focus / MRU cycle / toggle / two-press confirm launch).
+# Optional external `launch-app.toml` file (watched & hot-reloaded; inline `[launcher.apps]` overrides it):
 # file = "launch-app.toml"
+# Optional external command template fallback (leave unset to use Kanso's native launcher):
 # command_template = "gtk-launch {app}"
-default_launch = "confirm"
+default_launch = "confirm" # "confirm" | "always" | "never"
+confirm_timeout_ms = 2000
+toggle_to_previous = true
+confirm_notify = true
+# confirm_notify_cmd = "notify-send -t 2000 'Kanso' 'Press again to launch {app}'"
+
+[launcher.apps]
+# Inline chord bindings (`"AppA || AppB"` fallback chains or `{ app = "...", launch = "..." }`).
+"ctrl+super+alt+t" = "kitty || Terminal"
+"ctrl+super+alt+b" = "Firefox"
+"ctrl+super+alt+n" = { app = "Alacritty", launch = "always" }
 
 # --- Autostart Commands ---
 # Executed once at compositor startup in include order.
@@ -204,10 +227,26 @@ key = "W-S-t"
 action = "toggle_always_on_top"
 
 [[keybind]]
+key = "W-S-m"
+action = "minimize"
+
+[[keybind]]
+key = "W-S-u"
+action = "unminimize_last"
+
+[[keybind]]
 key = "ctrl+super+alt+slash"
 action = "toggle_caffeine"
 
 # --- Workspaces (1..4) ---
+
+[[keybind]]
+key = "W-Page_Down"
+action = "next_workspace"
+
+[[keybind]]
+key = "W-Page_Up"
+action = "previous_workspace"
 
 [[keybind]]
 key = "W-1"
@@ -250,6 +289,14 @@ action = { set_output_mode = "extend" }
 [[keybind]]
 key = "W-S-o"
 action = { set_output_mode = "external" }
+
+[[keybind]]
+key = "W-l"
+action = "lock"
+
+[[keybind]]
+key = "W-S-l"
+action = { lock = { skip_fade = true } }
 
 [[keybind]]
 key = "W-S-r"

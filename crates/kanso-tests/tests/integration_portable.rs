@@ -6,8 +6,8 @@ use std::path::Path;
 
 use kanso_config::{
     format_errors, load_and_validate, ActionConfig, DecorationMode as ConfigDecorationMode,
-    EdgeConfig, KeyCombo, MruScope as ConfigMruScope, OutputModeConfig, ScaleRuleConfig,
-    TriggerPhase, ValidatedConfig, WindowRuleConfig,
+    EdgeConfig, KeyCombo, LaunchMode, MruScope as ConfigMruScope, OutputModeConfig,
+    ScaleRuleConfig, TriggerPhase, ValidatedConfig, WindowRuleConfig,
 };
 use kanso_core::{
     is_internal_connector_name, round_rect_to_physical, ConnectorSnapshot, DecorationMode, Edge,
@@ -259,6 +259,50 @@ fn example_config_stacking_manager_rules_snapping_maximize_and_mru() {
         f19_release.unwrap().action,
         ActionConfig::Exec(vec!["dictate-ctl".to_owned(), "stop".to_owned()])
     );
+    for (combo_str, expected_action) in [
+        ("W-l", ActionConfig::Lock { skip_fade: false }),
+        ("W-S-l", ActionConfig::Lock { skip_fade: true }),
+        ("W-S-u", ActionConfig::UnminimizeLast),
+        ("W-Page_Down", ActionConfig::NextWorkspace),
+        ("W-Page_Up", ActionConfig::PreviousWorkspace),
+        (
+            "ctrl+super+alt+t",
+            ActionConfig::LaunchApp {
+                candidates: vec!["kitty".to_owned(), "Terminal".to_owned()],
+                launch_mode: LaunchMode::Confirm,
+            },
+        ),
+        (
+            "ctrl+super+alt+b",
+            ActionConfig::LaunchApp {
+                candidates: vec!["Firefox".to_owned()],
+                launch_mode: LaunchMode::Confirm,
+            },
+        ),
+        (
+            "ctrl+super+alt+n",
+            ActionConfig::LaunchApp {
+                candidates: vec!["Alacritty".to_owned()],
+                launch_mode: LaunchMode::Always,
+            },
+        ),
+    ] {
+        let combo = KeyCombo::parse(combo_str).unwrap();
+        assert_eq!(
+            validated
+                .lookup_keybind(&combo, TriggerPhase::Press)
+                .unwrap()
+                .action,
+            expected_action
+        );
+    }
+
+    let launcher = cfg.launcher.as_ref().unwrap();
+    assert_eq!(launcher.default_launch, LaunchMode::Confirm);
+    assert_eq!(launcher.confirm_timeout_ms, 2000);
+    assert!(launcher.toggle_to_previous);
+    assert!(launcher.confirm_notify);
+    assert_eq!(launcher.command_template, None);
 
     // Initialize StackingManager from validated config.
     let mut wm = StackingManager::new(cfg.general.workspaces, cfg.general.gap);
@@ -423,7 +467,10 @@ fn example_config_power_state_machine_10_3600_3610_3620_policy() {
     assert_eq!(idle.blank_secs, 3610);
     assert_eq!(idle.suspend_secs, 3620);
     assert_eq!(idle.lock_cmd.as_deref(), Some("hyprlock"));
+    assert_eq!(idle.fade_cmd, None);
     assert_eq!(idle.suspend_cmd.as_deref(), Some("systemctl suspend"));
+    assert!(idle.caffeine_inhibit_logind);
+    assert_eq!(validated.config.outputs.on_external_connected_cmd, None);
     assert!(idle.blank_when_locked_secs < idle.lock_secs);
     assert!(idle.lock_secs < idle.blank_secs);
     assert!(idle.blank_secs < idle.suspend_secs);
@@ -602,6 +649,7 @@ fn ipc_wire_compatibility_with_core_state_snapshots_and_strict_decoding() {
     // Round-trip Request variants + strict unknown-field checks.
     let requests = [
         Request::GetVersion,
+        Request::GetStatus,
         Request::GetOutputs,
         Request::GetWindows,
         Request::GetWorkspaces,
@@ -615,7 +663,10 @@ fn ipc_wire_compatibility_with_core_state_snapshots_and_strict_decoding() {
         },
         Request::ToggleMaximize,
         Request::ToggleFullscreen,
+        Request::UnminimizeLast,
         Request::MruPingPong,
+        Request::NextWindow,
+        Request::PreviousWindow,
         Request::GoToWorkspace { workspace: 2 },
         Request::SendToWorkspace {
             workspace: 3,
@@ -628,6 +679,16 @@ fn ipc_wire_compatibility_with_core_state_snapshots_and_strict_decoding() {
         Request::SetCaffeine {
             enabled: Some(true),
         },
+        Request::Lock { skip_fade: false },
+        Request::Lock { skip_fade: true },
+        Request::LaunchApp {
+            candidates: vec!["kitty".to_owned(), "Terminal".to_owned()],
+            launch_mode: None,
+        },
+        Request::LaunchApp {
+            candidates: vec!["Firefox".to_owned()],
+            launch_mode: Some("always".to_owned()),
+        },
         Request::ReloadConfig,
         Request::Quit,
         Request::Subscribe,
@@ -639,7 +700,15 @@ fn ipc_wire_compatibility_with_core_state_snapshots_and_strict_decoding() {
     }
 
     assert!(decode_line::<Request>(r#"{"cmd":"quit","extra":1}"#).is_err());
+    assert!(decode_line::<Request>(r#"{"cmd":"get_status","extra":1}"#).is_err());
+    assert!(decode_line::<Request>(r#"{"cmd":"unminimize_last","extra":1}"#).is_err());
+    assert!(decode_line::<Request>(r#"{"cmd":"next_window","extra":1}"#).is_err());
+    assert!(decode_line::<Request>(r#"{"cmd":"previous_window","extra":1}"#).is_err());
     assert!(decode_line::<Request>(r#"{"cmd":"focus_window","id":1,"extra":1}"#).is_err());
+    assert!(decode_line::<Request>(r#"{"cmd":"lock","skip_fade":true,"extra":1}"#).is_err());
+    assert!(
+        decode_line::<Request>(r#"{"cmd":"launch_app","candidates":["foot"],"extra":1}"#).is_err()
+    );
 
     // Round-trip Response variants + formatter output.
     let responses = [
@@ -647,6 +716,12 @@ fn ipc_wire_compatibility_with_core_state_snapshots_and_strict_decoding() {
         Response::Version {
             protocol_version: PROTOCOL_VERSION,
             kanso_version: "0.1.0".to_owned(),
+        },
+        Response::Status {
+            locked: false,
+            dpms_on: true,
+            caffeine: false,
+            output_mode: "extend".to_owned(),
         },
         Response::Outputs {
             outputs: outputs.clone(),
@@ -690,12 +765,21 @@ fn ipc_wire_compatibility_with_core_state_snapshots_and_strict_decoding() {
             output: Some("eDP-1".to_owned()),
         },
         Event::OutputChanged { outputs },
+        Event::OutputHotplugged {
+            name: "DP-1".to_owned(),
+            is_internal: false,
+            connected: true,
+        },
         Event::LockStateChanged { locked: true },
         Event::ConfigReloaded {
             ok: true,
             error: None,
         },
         Event::CaffeineChanged { enabled: true },
+        Event::LaunchConfirmPending {
+            app: "kitty".to_owned(),
+            timeout_ms: 2000,
+        },
     ];
     let mut stream_bytes = String::new();
     for ev in &events {

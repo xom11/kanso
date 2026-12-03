@@ -1,23 +1,23 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use kanso_config::{load_and_validate, AutostartCommand, ValidatedConfig};
+use kanso_config::{load_and_validate, AutostartCommand, LaunchMode, ValidatedConfig};
 use kanso_core::{
-    ConnectorSnapshot, DecorationMode, LogicalRect, OutputId, OutputMode, OutputPolicyEngine,
-    PowerEvent, StackingManager, WindowId, WindowState, WorkspaceId,
+    ConnectorSnapshot, DecorationMode, Edge, LogicalRect, OutputId, OutputMode, OutputPolicyEngine,
+    PowerAction, PowerEvent, SnapTarget, StackingManager, WindowId, WindowState, WorkspaceId,
 };
 use kanso_ipc::{
     Event, OutputInfo, Request, Response, WindowInfo, WorkspaceInfo, PROTOCOL_VERSION,
 };
-use smithay::backend::input::TabletToolDescriptor;
+use smithay::backend::input::{InputTime, TabletToolDescriptor};
 use smithay::backend::renderer::utils::{on_commit_buffer_handler, RendererSurfaceStateUserData};
 use smithay::delegate_dispatch2;
 use smithay::desktop::{
     find_popup_root_surface, get_popup_toplevel_coords, layer_map_for_output, LayerSurface,
     PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab, PopupUngrabStrategy, Space,
-    Window,
+    Window, WindowSurfaceType,
 };
 use smithay::input::keyboard::{KeymapFile, LedState, XkbConfig};
 use smithay::input::pointer::{CursorImageAttributes, CursorImageStatus, Focus, PointerHandle};
@@ -37,7 +37,9 @@ use smithay::reexports::wayland_server::protocol::{
     wl_buffer::WlBuffer, wl_output, wl_seat, wl_surface::WlSurface,
 };
 use smithay::reexports::wayland_server::{Client, Display, DisplayHandle, Resource};
-use smithay::utils::{Clock, IsAlive, Logical, Monotonic, Point, Rectangle, Serial, Size};
+use smithay::utils::{
+    Clock, IsAlive, Logical, Monotonic, Point, Rectangle, Serial, Size, SERIAL_COUNTER,
+};
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
     get_parent, with_states, with_surface_tree_upward, CompositorClientState, CompositorHandler,
@@ -64,6 +66,7 @@ use smithay::wayland::pointer_constraints::{
     with_pointer_constraint, ConstraintRemove, PointerConstraint, PointerConstraintsHandler,
     PointerConstraintsState,
 };
+use smithay::wayland::pointer_gestures::PointerGesturesState;
 use smithay::wayland::presentation::PresentationState;
 use smithay::wayland::relative_pointer::RelativePointerManagerState;
 use smithay::wayland::seat::WaylandFocus;
@@ -84,18 +87,18 @@ use smithay::wayland::session_lock::{
     LockSurface, SessionLockHandler, SessionLockManagerState, SessionLocker,
 };
 use smithay::wayland::shell::wlr_layer::{
-    Layer, LayerSurface as WlrLayerSurface, LayerSurfaceData, WlrLayerShellHandler,
-    WlrLayerShellState,
+    KeyboardInteractivity, Layer, LayerSurface as WlrLayerSurface, LayerSurfaceData,
+    WlrLayerShellHandler, WlrLayerShellState,
 };
 use smithay::wayland::shell::xdg::decoration::{XdgDecorationHandler, XdgDecorationState};
 use smithay::wayland::shell::xdg::{
-    Configure, PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
-    XdgToplevelSurfaceData,
+    Configure, PopupSurface, PositionerState, ToplevelStateSet, ToplevelSurface, XdgShellHandler,
+    XdgShellState, XdgToplevelSurfaceData,
 };
 use smithay::wayland::shm::{ShmHandler, ShmState};
 use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
 use smithay::wayland::socket::ListeningSocketSource;
-use smithay::wayland::text_input::{TextInputActivation, TextInputManagerState};
+use smithay::wayland::text_input::{TextInputActivation, TextInputManagerState, TextInputSeat};
 use smithay::wayland::viewporter::ViewporterState;
 use smithay::wayland::virtual_keyboard::VirtualKeyboardManagerState;
 use smithay::wayland::xdg_activation::{
@@ -109,13 +112,15 @@ use super::foreign_toplevel::{WlrForeignToplevelHandler, WlrForeignToplevelManag
 use super::input::KeymapOwner;
 use super::ipc_server::IpcServerState;
 use super::keybinds::KeybindTracker;
+use super::launcher::{AppLauncher, LaunchOutcome};
+use super::logind::{run_before_wake_hook, LogindBridge, LogindEvent};
 use super::power::PowerManager;
 use super::screencopy::{ScreencopyHandler, ScreencopyManagerState};
 use super::session::SessionGuard;
 use super::util::{
     convert_decoration_mode, convert_mru_scope, convert_output_mode, convert_scale_rules,
-    convert_window_rules, lock_or_recover, output_mode_name, parse_edge_str, parse_output_mode_str,
-    spawn_command, spawn_shell, SpawnEnv,
+    convert_window_rules, expand_path, lock_or_recover, output_mode_name, parse_edge_str,
+    parse_launch_mode_str, parse_output_mode_str, spawn_command, spawn_shell, SpawnEnv,
 };
 use super::watcher::ConfigWatcher;
 use super::xwayland::XwaylandSupervisor;
@@ -164,6 +169,9 @@ pub struct ManagedWindow {
 pub struct PendingToplevel {
     pub toplevel: ToplevelSurface,
     pub requested_decoration: Option<zxdg_toplevel_decoration_v1::Mode>,
+    pub initial_maximize: Option<Option<Output>>,
+    pub initial_fullscreen: Option<Option<Output>>,
+    pub initial_minimize: bool,
 }
 
 /// Central compositor state parameterized over [`BackendOps`].
@@ -184,6 +192,9 @@ pub struct KansoState<B: BackendOps + 'static> {
     pub ipc: IpcServerState,
     pub watcher: Option<ConfigWatcher>,
     pub reload_debounce_token: Option<RegistrationToken>,
+    pub hotplug_debounce_token: Option<RegistrationToken>,
+    pub logind: Option<LogindBridge>,
+    pub launcher: AppLauncher,
     pub xwayland: Option<XwaylandSupervisor>,
     pub session_guard: Option<SessionGuard>,
 
@@ -213,6 +224,7 @@ pub struct KansoState<B: BackendOps + 'static> {
     pub idle_notifier_state: IdleNotifierState<Self>,
     pub idle_inhibit_state: IdleInhibitManagerState,
     pub pointer_constraints_state: PointerConstraintsState,
+    pub pointer_gestures_state: PointerGesturesState,
     pub relative_pointer_state: RelativePointerManagerState,
     pub keyboard_shortcuts_inhibit_state: KeyboardShortcutsInhibitState,
     pub text_input_state: TextInputManagerState,
@@ -307,6 +319,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
         let idle_notifier_state = IdleNotifierState::new(&dh, loop_handle.clone());
         let idle_inhibit_state = IdleInhibitManagerState::new::<Self>(&dh);
         let pointer_constraints_state = PointerConstraintsState::new::<Self>(&dh);
+        let pointer_gestures_state = PointerGesturesState::new::<Self>(&dh);
         let relative_pointer_state = RelativePointerManagerState::new::<Self>(&dh);
         let keyboard_shortcuts_inhibit_state = KeyboardShortcutsInhibitState::new::<Self>(&dh);
         let text_input_state = TextInputManagerState::new::<Self>(&dh);
@@ -351,7 +364,18 @@ impl<B: BackendOps + 'static> KansoState<B> {
             warn!(?err, "failed applying initial window rules");
         }
 
-        let output_mode = convert_output_mode(config.config.outputs.mode);
+        let output_mode = config
+            .config
+            .outputs
+            .state_file
+            .as_deref()
+            .and_then(load_output_mode_state_file)
+            .unwrap_or_else(|| convert_output_mode(config.config.outputs.mode));
+        let lid_closed = if start_session_guard {
+            probe_initial_lid_closed()
+        } else {
+            false
+        };
 
         let watcher = if config_path.is_some() {
             let (tx, rx) = smithay::reexports::calloop::channel::channel::<()>();
@@ -381,13 +405,14 @@ impl<B: BackendOps + 'static> KansoState<B> {
         } else {
             None
         };
+        let extra_env = effective_extra_env(&config);
         let session_guard = if start_session_guard {
             let sock_str = ipc.socket_path().to_string_lossy().to_string();
             Some(SessionGuard::start(
                 &socket_name,
                 &sock_str,
                 xwayland.as_ref().and_then(XwaylandSupervisor::display_name),
-                &config.config.env,
+                &extra_env,
             ))
         } else {
             None
@@ -395,6 +420,13 @@ impl<B: BackendOps + 'static> KansoState<B> {
 
         let mut power = PowerManager::new();
         power.arm_timers(&loop_handle, &config.config.idle);
+
+        let logind = if start_session_guard {
+            let inhibit = power.caffeine() && config.config.idle.caffeine_inhibit_logind;
+            Some(LogindBridge::start(&loop_handle, inhibit))
+        } else {
+            None
+        };
 
         Ok(Self {
             backend,
@@ -407,11 +439,14 @@ impl<B: BackendOps + 'static> KansoState<B> {
             config,
             config_path,
             output_mode,
-            lid_closed: false,
+            lid_closed,
             power,
             ipc,
             watcher,
             reload_debounce_token: None,
+            hotplug_debounce_token: None,
+            logind,
+            launcher: AppLauncher::new(),
             xwayland,
             session_guard,
             space: Space::default(),
@@ -439,6 +474,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
             idle_notifier_state,
             idle_inhibit_state,
             pointer_constraints_state,
+            pointer_gestures_state,
             relative_pointer_state,
             keyboard_shortcuts_inhibit_state,
             text_input_state,
@@ -473,7 +509,89 @@ impl<B: BackendOps + 'static> KansoState<B> {
                 .as_ref()
                 .and_then(XwaylandSupervisor::display_name)
                 .map(str::to_owned),
-            extra: self.config.config.env.clone(),
+            extra: effective_extra_env(&self.config),
+        }
+    }
+
+    /// Returns `true` when an `ext_session_lock_v1` lock surface or locker confirmation is active.
+    pub fn session_lock_active(&self) -> bool {
+        self.power.is_locked()
+            || self.pending_session_locker.is_some()
+            || self.outputs.iter().any(|o| o.lock_surface.is_some())
+    }
+
+    /// Trigger session locking using the configured `[idle].lock_cmd` and optional fade command.
+    pub fn lock_session(&mut self, skip_fade: bool) {
+        self.execute_power_actions(&[PowerAction::StartLock { skip_fade }]);
+    }
+
+    /// Resolve launcher candidates and focus/spawn/notify per `LaunchOutcome`.
+    pub fn launch_app_candidates(&mut self, candidates: &[String], launch_mode: LaunchMode) {
+        if self.power.is_locked() {
+            return;
+        }
+        let env = self.spawn_env();
+        let launcher_cfg = self.config.config.launcher.clone();
+        let prev_ws = self.wm.active_workspace().get();
+        let outcome = self.launcher.resolve_and_launch(
+            candidates,
+            launch_mode,
+            launcher_cfg.as_ref(),
+            &mut self.wm,
+            &env,
+        );
+        match outcome {
+            LaunchOutcome::FocusWindow(id) => {
+                let _ = self.wm.focus_window(id);
+                self.sync_wm_to_wayland();
+                self.broadcast_workspace_change_if_needed(prev_ws);
+            }
+            LaunchOutcome::ConfirmPending {
+                app_name,
+                timeout_ms,
+            } => {
+                self.ipc.broadcast_event(&Event::LaunchConfirmPending {
+                    app: app_name,
+                    timeout_ms,
+                });
+            }
+            LaunchOutcome::Spawned { .. } | LaunchOutcome::NoOp => {}
+        }
+    }
+
+    /// Process `systemd-logind` sleep/wake events on the main `calloop` thread.
+    pub fn handle_logind_event(&mut self, event: LogindEvent) {
+        match event {
+            LogindEvent::PrepareForSleep(true) => {
+                info!("logind PrepareForSleep(true) received");
+                self.handle_power_event(PowerEvent::BeforeSleep);
+                let has_locker = self.config.config.idle.lock_cmd.is_some();
+                let already_locked = self.power.is_locked();
+                let loop_h = self.handle.clone();
+                if let Some(ref mut logind) = self.logind {
+                    if already_locked || !has_locker {
+                        logind.release_delay_lock(&loop_h);
+                    } else {
+                        logind.arm_sleep_fallback_timer(&loop_h);
+                    }
+                }
+            }
+            LogindEvent::PrepareForSleep(false) => {
+                info!("logind PrepareForSleep(false) received");
+                let loop_h = self.handle.clone();
+                if let Some(ref mut logind) = self.logind {
+                    logind.cancel_sleep_fallback_timer(&loop_h);
+                    logind.acquire_delay_lock();
+                }
+                let spurious_wake =
+                    if let Some(ref hook) = self.config.config.outputs.before_wake_hook {
+                        let env = self.spawn_env();
+                        run_before_wake_hook(hook, &env)
+                    } else {
+                        false
+                    };
+                self.handle_power_event(PowerEvent::Resume { spurious_wake });
+            }
         }
     }
 
@@ -505,6 +623,13 @@ impl<B: BackendOps + 'static> KansoState<B> {
         if let Some(tok) = self.reload_debounce_token.take() {
             self.handle.remove(tok);
         }
+        if let Some(tok) = self.hotplug_debounce_token.take() {
+            self.handle.remove(tok);
+        }
+        if let Some(ref mut logind) = self.logind {
+            logind.shutdown(&handle);
+        }
+        self.logind = None;
         if let Some(ref mut xw) = self.xwayland {
             xw.shutdown();
         }
@@ -590,12 +715,24 @@ impl<B: BackendOps + 'static> KansoState<B> {
         self.backend.reapply_libinput_config(&new_cfg.config.input);
 
         let watched = new_cfg.watched_files();
-        self.output_mode = convert_output_mode(new_cfg.config.outputs.mode);
+        self.output_mode = new_cfg
+            .config
+            .outputs
+            .state_file
+            .as_deref()
+            .and_then(load_output_mode_state_file)
+            .unwrap_or_else(|| convert_output_mode(new_cfg.config.outputs.mode));
         self.config = new_cfg;
+        self.launcher.invalidate_catalog();
         self.keybind_tracker.reset();
 
         if let Some(ref mut watcher) = self.watcher {
             watcher.sync_watches(&watched);
+        }
+
+        if let Some(ref mut logind) = self.logind {
+            let inhibit = self.power.caffeine() && self.config.config.idle.caffeine_inhibit_logind;
+            logind.sync_caffeine_inhibitor(inhibit);
         }
 
         self.recompute_output_layout();
@@ -614,7 +751,80 @@ impl<B: BackendOps + 'static> KansoState<B> {
 
     pub fn set_output_mode(&mut self, mode: OutputMode) {
         self.output_mode = mode;
+        if let Some(ref raw) = self.config.config.outputs.state_file {
+            save_output_mode_state_file(raw, mode);
+        }
         self.recompute_output_layout();
+    }
+
+    /// Migrate windows off `removed_output_name` onto an enabled fallback output.
+    pub fn migrate_output_windows(&mut self, removed_output_name: &str) {
+        let Some(mut fallback) = self.primary_enabled_output() else {
+            return;
+        };
+        if fallback.name() == removed_output_name {
+            let Some(other) = self
+                .outputs
+                .iter()
+                .find(|o| o.enabled && o.output.name() != removed_output_name)
+                .map(|o| o.output.clone())
+            else {
+                return;
+            };
+            fallback = other;
+        }
+        let fallback_workarea = self.workarea_for_output(&fallback);
+        let migrated = self.wm.migrate_windows_from_output(
+            &OutputId::new(removed_output_name),
+            &OutputId::new(fallback.name()),
+            fallback_workarea,
+        );
+        if !migrated.is_empty() {
+            self.sync_wm_to_wayland();
+        }
+    }
+
+    /// Trigger configured `[outputs].on_external_connected_cmd` after a 500ms debounce when
+    /// unlocked and DPMS-on, passing `KANSO_HOTPLUG_OUTPUT=<output_name>`.
+    pub fn on_external_output_connected(&mut self, output_name: &str) {
+        if self
+            .config
+            .config
+            .outputs
+            .on_external_connected_cmd
+            .is_none()
+            || self.power.is_locked()
+            || !self.power.is_dpms_on()
+        {
+            return;
+        }
+        if let Some(tok) = self.hotplug_debounce_token.take() {
+            self.handle.remove(tok);
+        }
+        let out_name = output_name.to_string();
+        if let Ok(tok) = self.handle.insert_source(
+            Timer::from_duration(Duration::from_millis(500)),
+            move |_, _, state| {
+                state.hotplug_debounce_token = None;
+                if state.power.is_locked() || !state.power.is_dpms_on() {
+                    return TimeoutAction::Drop;
+                }
+                let Some(ref raw_cmd) = state.config.config.outputs.on_external_connected_cmd
+                else {
+                    return TimeoutAction::Drop;
+                };
+                let cmd_str = kanso_config::expand_tilde(raw_cmd.trim())
+                    .to_string_lossy()
+                    .to_string();
+                let mut env = state.spawn_env();
+                env.extra
+                    .insert("KANSO_HOTPLUG_OUTPUT".to_string(), out_name.clone());
+                spawn_shell(&cmd_str, &env);
+                TimeoutAction::Drop
+            },
+        ) {
+            self.hotplug_debounce_token = Some(tok);
+        }
     }
 
     /// Recompute multi-output layout and scales via [`OutputPolicyEngine`] before advertising
@@ -623,6 +833,12 @@ impl<B: BackendOps + 'static> KansoState<B> {
         if self.outputs.is_empty() {
             return;
         }
+        let previously_enabled: Vec<String> = self
+            .outputs
+            .iter()
+            .filter(|o| o.enabled)
+            .map(|o| o.output.name())
+            .collect();
         let snapshots: Vec<ConnectorSnapshot> =
             self.outputs.iter().map(|o| o.snapshot.clone()).collect();
         let rules = convert_scale_rules(&self.config.config.outputs.scale_rules);
@@ -636,12 +852,27 @@ impl<B: BackendOps + 'static> KansoState<B> {
         self.backend
             .apply_output_layout(&mut self.outputs, &decisions, &mut self.space);
 
-        // Arrange layer surfaces on enabled outputs.
+        // Arrange layer surfaces on enabled outputs before migrating windows so fallback
+        // workareas reflect current exclusive zones.
         for mo in &self.outputs {
             if mo.enabled {
                 let mut map = layer_map_for_output(&mo.output);
                 map.arrange();
             }
+        }
+        let disabled_outputs: Vec<String> = self
+            .outputs
+            .iter()
+            .filter(|mo| {
+                !mo.enabled
+                    && previously_enabled
+                        .iter()
+                        .any(|name| name == &mo.output.name())
+            })
+            .map(|mo| mo.output.name())
+            .collect();
+        for name in disabled_outputs {
+            self.migrate_output_windows(&name);
         }
         self.fail_inactive_screencopy_frames();
         self.broadcast_outputs_changed();
@@ -767,26 +998,48 @@ impl<B: BackendOps + 'static> KansoState<B> {
 
             managed.window.set_activated(activated);
             managed.toplevel.with_pending_state(|s| {
-                if activated {
-                    s.states.set(xdg_toplevel::State::Activated);
-                } else {
-                    s.states.unset(xdg_toplevel::State::Activated);
-                }
-                if wm_state.maximized {
-                    s.states.set(xdg_toplevel::State::Maximized);
-                } else {
-                    s.states.unset(xdg_toplevel::State::Maximized);
-                }
-                if wm_state.fullscreen {
-                    s.states.set(xdg_toplevel::State::Fullscreen);
-                } else {
-                    s.states.unset(xdg_toplevel::State::Fullscreen);
-                }
+                set_or_unset_state(&mut s.states, xdg_toplevel::State::Activated, activated);
+                set_or_unset_state(
+                    &mut s.states,
+                    xdg_toplevel::State::Maximized,
+                    wm_state.maximized,
+                );
+                set_or_unset_state(
+                    &mut s.states,
+                    xdg_toplevel::State::Fullscreen,
+                    wm_state.fullscreen,
+                );
 
-                let target_w = (wm_state.rect.width.round() as i32).max(1);
-                let target_h = (wm_state.rect.height.round() as i32).max(1);
-                if wm_state.maximized || wm_state.fullscreen {
+                let (tiled_left, tiled_right, tiled_top, tiled_bottom) = match wm_state.snapped {
+                    Some(SnapTarget::Half(Edge::Left)) => (true, false, false, false),
+                    Some(SnapTarget::Half(Edge::Right)) => (false, true, false, false),
+                    Some(SnapTarget::Half(Edge::Up)) => (false, false, true, false),
+                    Some(SnapTarget::Half(Edge::Down)) => (false, false, false, true),
+                    Some(SnapTarget::QuarterTopLeft) => (true, false, true, false),
+                    Some(SnapTarget::QuarterTopRight) => (false, true, true, false),
+                    Some(SnapTarget::QuarterBottomLeft) => (true, false, false, true),
+                    Some(SnapTarget::QuarterBottomRight) => (false, true, false, true),
+                    None => (false, false, false, false),
+                };
+                set_or_unset_state(&mut s.states, xdg_toplevel::State::TiledLeft, tiled_left);
+                set_or_unset_state(&mut s.states, xdg_toplevel::State::TiledRight, tiled_right);
+                set_or_unset_state(&mut s.states, xdg_toplevel::State::TiledTop, tiled_top);
+                set_or_unset_state(
+                    &mut s.states,
+                    xdg_toplevel::State::TiledBottom,
+                    tiled_bottom,
+                );
+
+                if wm_state.has_wm_size
+                    || wm_state.maximized
+                    || wm_state.fullscreen
+                    || wm_state.snapped.is_some()
+                {
+                    let target_w = (wm_state.rect.width.round() as i32).max(1);
+                    let target_h = (wm_state.rect.height.round() as i32).max(1);
                     s.size = Some((target_w, target_h).into());
+                } else {
+                    s.size = None;
                 }
             });
             managed.toplevel.send_pending_configure();
@@ -817,7 +1070,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
         }
 
         // Synchronize keyboard focus (lock surface > exclusive layer > focused window).
-        let serial = Serial::from(0);
+        let serial = SERIAL_COUNTER.next_serial();
         let desired_focus = if self.power.is_locked() {
             self.outputs
                 .iter()
@@ -833,7 +1086,12 @@ impl<B: BackendOps + 'static> KansoState<B> {
 
         if let Some(keyboard) = self.seat.get_keyboard() {
             if keyboard.current_focus() != desired_focus {
+                let clearing = desired_focus.is_none();
                 keyboard.set_focus(self, desired_focus, serial);
+                if clearing {
+                    let seat = self.seat.clone();
+                    self.focus_changed(&seat, None);
+                }
             }
         }
 
@@ -856,10 +1114,37 @@ impl<B: BackendOps + 'static> KansoState<B> {
 
     /// Handle a single decoded IPC [`Request`].
     pub fn handle_ipc_request(&mut self, client_id: u64, req: Request) -> Response {
+        if self.power.is_locked()
+            && !matches!(
+                req,
+                Request::GetVersion
+                    | Request::GetStatus
+                    | Request::GetOutputs
+                    | Request::GetWindows
+                    | Request::GetWorkspaces
+                    | Request::GetFocusedWindow
+                    | Request::Subscribe
+                    | Request::SetCaffeine { .. }
+                    | Request::SetDpms { .. }
+                    | Request::SetOutputMode { .. }
+                    | Request::Lock { .. }
+            )
+        {
+            return Response::Error {
+                message: "session is locked".to_string(),
+            };
+        }
+
         match req {
             Request::GetVersion => Response::Version {
                 protocol_version: PROTOCOL_VERSION,
                 kanso_version: env!("KANSO_VERSION_STRING").to_string(),
+            },
+            Request::GetStatus => Response::Status {
+                locked: self.power.is_locked(),
+                dpms_on: self.power.is_dpms_on(),
+                caffeine: self.power.caffeine(),
+                output_mode: output_mode_name(self.output_mode).to_string(),
             },
             Request::GetOutputs => Response::Outputs {
                 outputs: self.output_infos(),
@@ -881,15 +1166,19 @@ impl<B: BackendOps + 'static> KansoState<B> {
                     .map(|w| self.window_info(w));
                 Response::FocusedWindow { window }
             }
-            Request::FocusWindow { id } => match self.wm.focus_window(WindowId(id)) {
-                Ok(()) => {
-                    self.sync_wm_to_wayland();
-                    Response::Ok
+            Request::FocusWindow { id } => {
+                let prev_ws = self.wm.active_workspace().get();
+                match self.wm.focus_window(WindowId(id)) {
+                    Ok(()) => {
+                        self.sync_wm_to_wayland();
+                        self.broadcast_workspace_change_if_needed(prev_ws);
+                        Response::Ok
+                    }
+                    Err(err) => Response::Error {
+                        message: err.to_string(),
+                    },
                 }
-                Err(err) => Response::Error {
-                    message: err.to_string(),
-                },
-            },
+            }
             Request::CloseWindow { id } => {
                 let target = id.map(WindowId).or_else(|| self.wm.focused_window());
                 if let Some(win_id) = target {
@@ -928,9 +1217,35 @@ impl<B: BackendOps + 'static> KansoState<B> {
                 }
                 Response::Ok
             }
+            Request::UnminimizeLast => {
+                let prev_ws = self.wm.active_workspace().get();
+                if self.wm.unminimize_last().is_some() {
+                    self.sync_wm_to_wayland();
+                    self.broadcast_workspace_change_if_needed(prev_ws);
+                }
+                Response::Ok
+            }
             Request::MruPingPong => {
+                let prev_ws = self.wm.active_workspace().get();
                 if self.wm.mru_ping_pong().is_some() {
                     self.sync_wm_to_wayland();
+                    self.broadcast_workspace_change_if_needed(prev_ws);
+                }
+                Response::Ok
+            }
+            Request::NextWindow => {
+                let prev_ws = self.wm.active_workspace().get();
+                if self.wm.mru_cycle(1).is_some() {
+                    self.sync_wm_to_wayland();
+                    self.broadcast_workspace_change_if_needed(prev_ws);
+                }
+                Response::Ok
+            }
+            Request::PreviousWindow => {
+                let prev_ws = self.wm.active_workspace().get();
+                if self.wm.mru_cycle(-1).is_some() {
+                    self.sync_wm_to_wayland();
+                    self.broadcast_workspace_change_if_needed(prev_ws);
                 }
                 Response::Ok
             }
@@ -988,6 +1303,34 @@ impl<B: BackendOps + 'static> KansoState<B> {
                 }
                 Response::Ok
             }
+            Request::Lock { skip_fade } => {
+                self.lock_session(skip_fade);
+                Response::Ok
+            }
+            Request::LaunchApp {
+                candidates,
+                launch_mode,
+            } => {
+                let resolved_mode = match launch_mode {
+                    Some(raw) => match parse_launch_mode_str(&raw) {
+                        Some(mode) => mode,
+                        None => {
+                            return Response::Error {
+                                message: format!("invalid launch mode `{raw}`"),
+                            };
+                        }
+                    },
+                    None => self
+                        .config
+                        .config
+                        .launcher
+                        .as_ref()
+                        .map(|l| l.default_launch)
+                        .unwrap_or_default(),
+                };
+                self.launch_app_candidates(&candidates, resolved_mode);
+                Response::Ok
+            }
             Request::ReloadConfig => match self.reload_config() {
                 Ok(()) => Response::Ok,
                 Err(message) => Response::Error { message },
@@ -1020,11 +1363,30 @@ impl<B: BackendOps + 'static> KansoState<B> {
         }
     }
 
-    fn map_new_toplevel(&mut self, toplevel: ToplevelSurface) {
+    fn map_new_toplevel(&mut self, pending: PendingToplevel) {
+        let PendingToplevel {
+            toplevel,
+            initial_maximize,
+            initial_fullscreen,
+            initial_minimize,
+            ..
+        } = pending;
         let surface_id = toplevel.wl_surface().id();
         if self.surface_to_window.contains_key(&surface_id) {
             return;
         }
+
+        let is_xwayland = self
+            .xwayland
+            .as_ref()
+            .and_then(XwaylandSupervisor::pid)
+            .is_some_and(|xw_pid| {
+                self.display_handle
+                    .get_client(surface_id.clone())
+                    .ok()
+                    .and_then(|client| client.get_credentials(&self.display_handle).ok())
+                    .is_some_and(|creds| u32::try_from(creds.pid).ok() == Some(xw_pid))
+            });
 
         let (app_id, title) = read_toplevel_metadata(toplevel.wl_surface());
         let output = self.primary_enabled_output();
@@ -1058,17 +1420,6 @@ impl<B: BackendOps + 'static> KansoState<B> {
             .foreign_toplevel_list_state
             .new_toplevel::<Self>(&title, &app_id);
 
-        if let Some(wm_state) = self.wm.window(id).cloned() {
-            self.wlr_foreign_toplevel_state.add_toplevel::<Self>(
-                &wm_state,
-                output.as_ref(),
-                self.wm.focused_window() == Some(id),
-            );
-            let info = self.window_info(&wm_state);
-            self.ipc
-                .broadcast_event(&Event::WindowOpened { window: info });
-        }
-
         self.surface_to_window.insert(surface_id, id);
         self.windows.insert(
             id,
@@ -1077,9 +1428,38 @@ impl<B: BackendOps + 'static> KansoState<B> {
                 window,
                 toplevel,
                 ext_foreign_handle: Some(ext_handle),
-                is_xwayland: false,
+                is_xwayland,
             },
         );
+
+        if let Some(preferred_out) = initial_maximize {
+            if let Some(out) = preferred_out.or_else(|| self.output_for_window(id)) {
+                let wa = self.workarea_for_output(&out);
+                let _ = self.wm.toggle_maximize(id, wa, OutputId::new(out.name()));
+            }
+        }
+        if let Some(preferred_out) = initial_fullscreen {
+            if let Some(out) = preferred_out.or_else(|| self.output_for_window(id)) {
+                let out_rect = self.output_logical_rect(&out);
+                let _ = self.wm.set_window_output(id, OutputId::new(out.name()));
+                let _ = self.wm.toggle_fullscreen(id, out_rect);
+            }
+        }
+        if initial_minimize {
+            let _ = self.wm.set_minimized(id, true);
+        }
+
+        if let Some(wm_state) = self.wm.window(id).cloned() {
+            let target_out = self.output_by_name(wm_state.output.as_str()).or(output);
+            self.wlr_foreign_toplevel_state.add_toplevel::<Self>(
+                &wm_state,
+                target_out.as_ref(),
+                self.wm.focused_window() == Some(id),
+            );
+            let info = self.window_info(&wm_state);
+            self.ipc
+                .broadcast_event(&Event::WindowOpened { window: info });
+        }
 
         self.sync_wm_to_wayland();
     }
@@ -1109,6 +1489,9 @@ impl<B: BackendOps + 'static> KansoState<B> {
                 PendingToplevel {
                     toplevel: managed.toplevel,
                     requested_decoration: None,
+                    initial_maximize: None,
+                    initial_fullscreen: None,
+                    initial_minimize: false,
                 },
             );
         }
@@ -1254,6 +1637,8 @@ impl<B: BackendOps + 'static> CompositorHandler for KansoState<B> {
         } else if let Some(pending) = self.pending_toplevels.get(&root_id) {
             let toplevel = pending.toplevel.clone();
             let requested_dec = pending.requested_decoration;
+            let initial_max = pending.initial_maximize.clone();
+            let initial_fs = pending.initial_fullscreen.clone();
             if !toplevel.is_initial_configure_sent() {
                 let (app_id, title) = read_toplevel_metadata(toplevel.wl_surface());
                 let dec_mode = requested_dec.unwrap_or_else(|| {
@@ -1262,14 +1647,34 @@ impl<B: BackendOps + 'static> CompositorHandler for KansoState<B> {
                         (!title.is_empty()).then_some(title.as_str()),
                     )
                 });
+                let initial_size_and_state = if let Some(preferred_out) = initial_fs {
+                    preferred_out
+                        .or_else(|| self.primary_enabled_output())
+                        .map(|o| self.output_logical_rect(&o))
+                        .map(|r| (xdg_toplevel::State::Fullscreen, r))
+                } else if let Some(preferred_out) = initial_max {
+                    preferred_out
+                        .or_else(|| self.primary_enabled_output())
+                        .map(|o| self.workarea_for_output(&o))
+                        .map(|r| (xdg_toplevel::State::Maximized, r))
+                } else {
+                    None
+                };
                 toplevel.with_pending_state(|s| {
                     s.decoration_mode = Some(dec_mode);
                     s.states.set(xdg_toplevel::State::Activated);
+                    if let Some((state_flag, rect)) = initial_size_and_state {
+                        s.states.set(state_flag);
+                        let w = (rect.width.round() as i32).max(1);
+                        let h = (rect.height.round() as i32).max(1);
+                        s.size = Some((w, h).into());
+                    }
                 });
                 toplevel.send_configure();
             } else if &root == surface && surface_has_buffer(surface) {
-                self.pending_toplevels.remove(&root_id);
-                self.map_new_toplevel(toplevel);
+                if let Some(pending_info) = self.pending_toplevels.remove(&root_id) {
+                    self.map_new_toplevel(pending_info);
+                }
             }
         }
 
@@ -1313,16 +1718,17 @@ impl<B: BackendOps + 'static> CompositorHandler for KansoState<B> {
             }
         }
 
-        // Send initial configure on popups and layer surfaces, and arrange layer maps.
-        let mut layer_changed_output: Option<Output> = None;
+        // Arrange layer surfaces first so size/anchors are computed before configuring.
         for mo in &self.outputs {
             if !mo.enabled {
                 continue;
             }
-            let map = layer_map_for_output(&mo.output);
-            if let Some(layer) =
-                map.layer_for_surface(surface, smithay::desktop::WindowSurfaceType::TOPLEVEL)
+            let mut map = layer_map_for_output(&mo.output);
+            if let Some(layer) = map
+                .layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
+                .cloned()
             {
+                let arranged_changed = map.arrange();
                 let initial_sent = with_states(layer.wl_surface(), |states| {
                     states
                         .data_map
@@ -1332,14 +1738,28 @@ impl<B: BackendOps + 'static> CompositorHandler for KansoState<B> {
                 });
                 if !initial_sent {
                     layer.layer_surface().send_configure();
+                } else {
+                    layer.layer_surface().send_pending_configure();
                 }
-                layer_changed_output = Some(mo.output.clone());
+                drop(map);
+
+                let kb_interactivity = layer.cached_state().keyboard_interactivity;
+                let kb_focused_this_layer = self
+                    .seat
+                    .get_keyboard()
+                    .and_then(|kb| kb.current_focus())
+                    .is_some_and(|f| &f.0 == layer.wl_surface());
+                if kb_interactivity == KeyboardInteractivity::Exclusive
+                    || self.exclusive_keyboard_layer().is_some()
+                    || (kb_focused_this_layer && kb_interactivity == KeyboardInteractivity::None)
+                    || (arranged_changed
+                        && !(kb_focused_this_layer
+                            && kb_interactivity == KeyboardInteractivity::OnDemand))
+                {
+                    self.sync_wm_to_wayland();
+                }
                 break;
             }
-        }
-        if let Some(output) = layer_changed_output {
-            let mut map = layer_map_for_output(&output);
-            map.arrange();
         }
 
         with_surface_tree_upward(
@@ -1382,6 +1802,16 @@ impl<B: BackendOps + 'static> SeatHandler for KansoState<B> {
         let focus = target.and_then(|t| dh.get_client(t.0.id()).ok());
         set_data_device_focus(dh, seat, focus.clone());
         set_primary_focus(dh, seat, focus);
+
+        let new_surf = target.map(|t| t.0.clone());
+        let text_input = seat.text_input();
+        if text_input.focus() != new_surf {
+            text_input.leave();
+            text_input.set_focus(new_surf.clone());
+            if new_surf.is_some() {
+                text_input.enter();
+            }
+        }
     }
 
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
@@ -1509,6 +1939,9 @@ impl<B: BackendOps + 'static> XdgShellHandler for KansoState<B> {
             PendingToplevel {
                 toplevel: surface,
                 requested_decoration: None,
+                initial_maximize: None,
+                initial_fullscreen: None,
+                initial_minimize: false,
             },
         );
     }
@@ -1623,34 +2056,51 @@ impl<B: BackendOps + 'static> XdgShellHandler for KansoState<B> {
     }
 
     fn maximize_request(&mut self, surface: ToplevelSurface) {
-        if let Some(win_id) = self
-            .surface_to_window
-            .get(&surface.wl_surface().id())
-            .copied()
-        {
+        let key = surface.wl_surface().id();
+        if let Some(win_id) = self.surface_to_window.get(&key).copied() {
             if self.wm.window(win_id).is_some_and(|w| !w.maximized) {
                 self.toggle_maximize_window(win_id);
             } else {
                 surface.send_configure();
             }
         } else {
-            surface.send_configure();
+            if let Some(pending) = self.pending_toplevels.get_mut(&key) {
+                pending.initial_maximize = Some(None);
+            }
+            if surface.is_initial_configure_sent() {
+                if let Some(out) = self.primary_enabled_output() {
+                    let wa = self.workarea_for_output(&out);
+                    let w = (wa.width.round() as i32).max(1);
+                    let h = (wa.height.round() as i32).max(1);
+                    surface.with_pending_state(|s| {
+                        s.states.set(xdg_toplevel::State::Maximized);
+                        s.size = Some((w, h).into());
+                    });
+                }
+                surface.send_pending_configure();
+            }
         }
     }
 
     fn unmaximize_request(&mut self, surface: ToplevelSurface) {
-        if let Some(win_id) = self
-            .surface_to_window
-            .get(&surface.wl_surface().id())
-            .copied()
-        {
+        let key = surface.wl_surface().id();
+        if let Some(win_id) = self.surface_to_window.get(&key).copied() {
             if self.wm.window(win_id).is_some_and(|w| w.maximized) {
                 self.toggle_maximize_window(win_id);
             } else {
                 surface.send_configure();
             }
         } else {
-            surface.send_configure();
+            if let Some(pending) = self.pending_toplevels.get_mut(&key) {
+                pending.initial_maximize = None;
+            }
+            if surface.is_initial_configure_sent() {
+                surface.with_pending_state(|s| {
+                    s.states.unset(xdg_toplevel::State::Maximized);
+                    s.size = None;
+                });
+                surface.send_pending_configure();
+            }
         }
     }
 
@@ -1659,45 +2109,61 @@ impl<B: BackendOps + 'static> XdgShellHandler for KansoState<B> {
         surface: ToplevelSurface,
         wl_output: Option<wl_output::WlOutput>,
     ) {
-        if let Some(win_id) = self
-            .surface_to_window
-            .get(&surface.wl_surface().id())
-            .copied()
-        {
-            let target_out = wl_output.as_ref().and_then(Output::from_resource);
+        let key = surface.wl_surface().id();
+        let target_out = wl_output.as_ref().and_then(Output::from_resource);
+        if let Some(win_id) = self.surface_to_window.get(&key).copied() {
             if self.wm.window(win_id).is_some_and(|w| !w.fullscreen) {
                 self.toggle_fullscreen_window(win_id, target_out);
             } else {
                 surface.send_configure();
             }
         } else {
-            surface.send_configure();
+            if let Some(pending) = self.pending_toplevels.get_mut(&key) {
+                pending.initial_fullscreen = Some(target_out.clone());
+            }
+            if surface.is_initial_configure_sent() {
+                if let Some(out) = target_out.or_else(|| self.primary_enabled_output()) {
+                    let rect = self.output_logical_rect(&out);
+                    let w = (rect.width.round() as i32).max(1);
+                    let h = (rect.height.round() as i32).max(1);
+                    surface.with_pending_state(|s| {
+                        s.states.set(xdg_toplevel::State::Fullscreen);
+                        s.size = Some((w, h).into());
+                    });
+                }
+                surface.send_pending_configure();
+            }
         }
     }
 
     fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
-        if let Some(win_id) = self
-            .surface_to_window
-            .get(&surface.wl_surface().id())
-            .copied()
-        {
+        let key = surface.wl_surface().id();
+        if let Some(win_id) = self.surface_to_window.get(&key).copied() {
             if self.wm.window(win_id).is_some_and(|w| w.fullscreen) {
                 self.toggle_fullscreen_window(win_id, None);
             } else {
                 surface.send_configure();
             }
         } else {
-            surface.send_configure();
+            if let Some(pending) = self.pending_toplevels.get_mut(&key) {
+                pending.initial_fullscreen = None;
+            }
+            if surface.is_initial_configure_sent() {
+                surface.with_pending_state(|s| {
+                    s.states.unset(xdg_toplevel::State::Fullscreen);
+                    s.size = None;
+                });
+                surface.send_pending_configure();
+            }
         }
     }
 
     fn minimize_request(&mut self, surface: ToplevelSurface) {
-        if let Some(win_id) = self
-            .surface_to_window
-            .get(&surface.wl_surface().id())
-            .copied()
-        {
+        let key = surface.wl_surface().id();
+        if let Some(win_id) = self.surface_to_window.get(&key).copied() {
             self.set_window_minimized(win_id, true);
+        } else if let Some(pending) = self.pending_toplevels.get_mut(&key) {
+            pending.initial_minimize = true;
         }
     }
 
@@ -1713,22 +2179,14 @@ impl<B: BackendOps + 'static> XdgShellHandler for KansoState<B> {
             return;
         };
         let (app_id, _) = read_toplevel_metadata(surface.wl_surface());
+        let _ = self.wm.update_window_app_id(win_id, app_id.clone());
         if let Some(managed) = self.windows.get(&win_id) {
             if let Some(ref ext) = managed.ext_foreign_handle {
                 ext.send_app_id(&app_id);
                 ext.send_done();
             }
         }
-        if let Some(w) = self.wm.window(win_id).cloned() {
-            let mut updated = w;
-            updated.app_id = app_id;
-            let out = self.output_by_name(updated.output.as_str());
-            self.wlr_foreign_toplevel_state.sync_toplevel(
-                &updated,
-                out.as_ref(),
-                self.wm.focused_window() == Some(win_id),
-            );
-        }
+        self.sync_wm_to_wayland();
     }
 
     fn title_changed(&mut self, surface: ToplevelSurface) {
@@ -1829,14 +2287,21 @@ impl<B: BackendOps + 'static> WlrLayerShellHandler for KansoState<B> {
             return;
         };
 
+        let layer_surface = LayerSurface::new(surface, namespace);
+        let is_exclusive =
+            layer_surface.cached_state().keyboard_interactivity == KeyboardInteractivity::Exclusive;
         let mut map = layer_map_for_output(&output);
-        if let Err(err) = map.map_layer(&LayerSurface::new(surface, namespace)) {
+        if let Err(err) = map.map_layer(&layer_surface) {
             warn!(error = ?err, "failed mapping layer surface");
             return;
         }
         map.arrange();
         drop(map);
-        self.backend.request_redraw();
+        if is_exclusive || self.exclusive_keyboard_layer().is_some() {
+            self.sync_wm_to_wayland();
+        } else {
+            self.backend.request_redraw();
+        }
     }
 
     fn new_popup(&mut self, _parent: WlrLayerSurface, popup: PopupSurface) {
@@ -1888,8 +2353,11 @@ impl<B: BackendOps + 'static> XdgActivationHandler for KansoState<B> {
     }
 
     fn token_created(&mut self, _token: XdgActivationToken, data: XdgActivationTokenData) -> bool {
-        let Some((serial, seat_res)) = data.serial else {
+        if self.power.is_locked() {
             return false;
+        }
+        let Some((serial, seat_res)) = data.serial else {
+            return true;
         };
         let Some(seat) = Seat::<Self>::from_resource(&seat_res) else {
             return false;
@@ -1912,10 +2380,19 @@ impl<B: BackendOps + 'static> XdgActivationHandler for KansoState<B> {
         token_data: XdgActivationTokenData,
         surface: WlSurface,
     ) {
+        if self.power.is_locked() {
+            return;
+        }
         if token_data.timestamp.elapsed().as_secs() < 10 {
-            if let Some(win_id) = self.surface_to_window.get(&surface.id()).copied() {
+            let mut root = surface;
+            while let Some(parent) = get_parent(&root) {
+                root = parent;
+            }
+            if let Some(win_id) = self.surface_to_window.get(&root.id()).copied() {
+                let prev_ws = self.wm.active_workspace().get();
                 if self.wm.focus_window(win_id).is_ok() {
                     self.sync_wm_to_wayland();
+                    self.broadcast_workspace_change_if_needed(prev_ws);
                 }
             }
         }
@@ -1933,6 +2410,13 @@ impl<B: BackendOps + 'static> SessionLockHandler for KansoState<B> {
             drop(confirmation);
             return;
         }
+        if let Some(kb) = self.seat.get_keyboard() {
+            kb.unset_grab(self);
+        }
+        let pointer = self.pointer.clone();
+        pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), InputTime::now());
+        self.keybind_tracker.reset();
+        self.ensure_physical_keymap_active();
         confirmation.lock();
         self.handle_power_event(PowerEvent::SessionLocked);
         self.sync_wm_to_wayland();
@@ -1943,6 +2427,7 @@ impl<B: BackendOps + 'static> SessionLockHandler for KansoState<B> {
             mo.lock_surface = None;
         }
         self.pending_session_locker = None;
+        self.power.reap_lock_child();
         self.handle_power_event(PowerEvent::SessionUnlocked);
         self.sync_wm_to_wayland();
     }
@@ -2072,20 +2557,45 @@ impl<B: BackendOps + 'static> InputMethodHandler for KansoState<B> {
     fn popup_repositioned(&mut self, _surface: ImPopupSurface) {}
 
     fn parent_geometry(&self, parent: &WlSurface) -> Rectangle<i32, Logical> {
-        self.surface_to_window
-            .get(&parent.id())
+        let mut root = parent.clone();
+        while let Some(p) = get_parent(&root) {
+            root = p;
+        }
+        if let Some(w) = self
+            .surface_to_window
+            .get(&root.id())
             .and_then(|id| self.wm.window(*id))
-            .map(|w| {
-                Rectangle::new(
-                    (w.rect.x.round() as i32, w.rect.y.round() as i32).into(),
-                    (
-                        w.rect.width.round().max(1.0) as i32,
-                        w.rect.height.round().max(1.0) as i32,
-                    )
-                        .into(),
+        {
+            return Rectangle::new(
+                (w.rect.x.round() as i32, w.rect.y.round() as i32).into(),
+                (
+                    w.rect.width.round().max(1.0) as i32,
+                    w.rect.height.round().max(1.0) as i32,
                 )
-            })
-            .unwrap_or_default()
+                    .into(),
+            );
+        }
+        for mo in &self.outputs {
+            if !mo.enabled {
+                continue;
+            }
+            let out_loc = self
+                .space
+                .output_geometry(&mo.output)
+                .map(|g| g.loc)
+                .unwrap_or_else(|| mo.output.current_location());
+            let map = layer_map_for_output(&mo.output);
+            if let Some(layer) = map.layer_for_surface(
+                parent,
+                WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE,
+            ) {
+                if let Some(mut geo) = map.layer_geometry(layer) {
+                    geo.loc += out_loc;
+                    return geo;
+                }
+            }
+        }
+        Rectangle::default()
     }
 }
 
@@ -2101,16 +2611,27 @@ impl<B: BackendOps + 'static> WlrForeignToplevelHandler for KansoState<B> {
     }
 
     fn wlr_activate_window(&mut self, id: WindowId) {
+        if self.power.is_locked() {
+            return;
+        }
+        let prev_ws = self.wm.active_workspace().get();
         if self.wm.focus_window(id).is_ok() {
             self.sync_wm_to_wayland();
+            self.broadcast_workspace_change_if_needed(prev_ws);
         }
     }
 
     fn wlr_close_window(&mut self, id: WindowId) {
+        if self.power.is_locked() {
+            return;
+        }
         self.close_window(id);
     }
 
     fn wlr_set_maximized(&mut self, id: WindowId, maximized: bool) {
+        if self.power.is_locked() {
+            return;
+        }
         let current = self.wm.window(id).map(|w| w.maximized);
         if current == Some(!maximized) {
             self.toggle_maximize_window(id);
@@ -2118,10 +2639,16 @@ impl<B: BackendOps + 'static> WlrForeignToplevelHandler for KansoState<B> {
     }
 
     fn wlr_set_minimized(&mut self, id: WindowId, minimized: bool) {
+        if self.power.is_locked() {
+            return;
+        }
         self.set_window_minimized(id, minimized);
     }
 
     fn wlr_set_fullscreen(&mut self, id: WindowId, fullscreen: bool, output: Option<Output>) {
+        if self.power.is_locked() {
+            return;
+        }
         let current = self.wm.window(id).map(|w| w.fullscreen);
         if current == Some(!fullscreen) {
             self.toggle_fullscreen_window(id, output);
@@ -2204,6 +2731,91 @@ pub fn build_output_from_snapshot(
         Some(logical_pos),
     );
     output
+}
+
+fn set_or_unset_state(states: &mut ToplevelStateSet, flag: xdg_toplevel::State, active: bool) {
+    if active {
+        states.set(flag);
+    } else {
+        states.unset(flag);
+    }
+}
+
+fn effective_extra_env(config: &ValidatedConfig) -> BTreeMap<String, String> {
+    let mut extra = config.config.env.clone();
+    extra
+        .entry("XCURSOR_THEME".to_string())
+        .or_insert_with(|| config.config.general.cursor_theme.clone());
+    extra
+        .entry("XCURSOR_SIZE".to_string())
+        .or_insert_with(|| config.config.general.cursor_size.to_string());
+    extra
+}
+
+fn probe_initial_lid_closed() -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc/acpi/button/lid") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let state_path = entry.path().join("state");
+        if let Ok(content) = std::fs::read_to_string(&state_path) {
+            if content.to_ascii_lowercase().contains("closed") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn load_output_mode_state_file(raw: &str) -> Option<OutputMode> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = expand_path(trimmed);
+    let content = std::fs::read_to_string(&path).ok()?;
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
+        if let Some(mode_str) = val.get("mode").and_then(|v| v.as_str()) {
+            return parse_output_mode_str(mode_str);
+        }
+        if let Some(mode_str) = val.as_str() {
+            return parse_output_mode_str(mode_str);
+        }
+    }
+    parse_output_mode_str(&content)
+}
+
+fn save_output_mode_state_file(raw: &str, mode: OutputMode) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let path = expand_path(trimmed);
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Err(err) = std::fs::create_dir_all(parent) {
+                warn!(path = %parent.display(), error = %err, "failed creating output state_file directory");
+                return;
+            }
+        }
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("output-state");
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+    let payload = format!(
+        "{}\n",
+        serde_json::json!({ "mode": output_mode_name(mode) })
+    );
+    if let Err(err) = std::fs::write(&tmp_path, payload.as_bytes()) {
+        warn!(path = %tmp_path.display(), error = %err, "failed writing temporary output state file");
+        return;
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, &path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        warn!(path = %path.display(), error = %err, "failed persisting output state_file");
+    }
 }
 
 delegate_dispatch2!(@<B: BackendOps + 'static> KansoState<B>);

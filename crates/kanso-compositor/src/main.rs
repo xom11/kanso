@@ -2,13 +2,14 @@ mod cli;
 #[cfg(target_os = "linux")]
 mod compositor;
 mod config_path;
+mod desktop;
 
 use std::process::ExitCode;
 
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
-use cli::{run_msg, run_validate, validate_target_path, Cli, Command};
+use cli::{run_launcher, run_msg, run_validate, validate_target_path, Cli, Command};
 
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
@@ -29,6 +30,7 @@ fn main() -> ExitCode {
             run_validate(&target)
         }
         Some(Command::Msg(args)) => run_msg(args),
+        Some(Command::Launcher(args)) => run_launcher(args),
         None => run_compositor(cli),
     }
 }
@@ -50,7 +52,7 @@ fn run_compositor(cli: Cli) -> ExitCode {
     let _ = cli;
     eprintln!(
         "error: the Kanso Wayland compositor requires Linux (DRM/KMS, udev, libinput, Wayland). \
-         Only `kanso validate`, `kanso msg`, and `--version`/`--help` are available on {}.",
+         Only `kanso validate`, `kanso msg`, `kanso launcher`, and `--version`/`--help` are available on {}.",
         std::env::consts::OS
     );
     ExitCode::FAILURE

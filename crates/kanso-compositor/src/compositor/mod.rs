@@ -5,6 +5,7 @@ pub mod input;
 pub mod ipc_server;
 pub mod keybinds;
 pub mod launcher;
+pub mod logind;
 pub mod power;
 pub mod render;
 pub mod screencopy;

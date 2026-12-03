@@ -1,3 +1,4 @@
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -16,15 +17,18 @@ use smithay::backend::renderer::{Color32F, ImportAll, ImportMem, Renderer, Textu
 use smithay::desktop::space::SurfaceTree;
 use smithay::desktop::utils::{
     send_frames_surface_tree, surface_presentation_feedback_flags_from_states,
-    surface_primary_scanout_output, update_surface_primary_scanout_output,
-    OutputPresentationFeedback,
+    surface_primary_scanout_output, take_presentation_feedback_surface_tree,
+    update_surface_primary_scanout_output, OutputPresentationFeedback,
 };
 use smithay::desktop::{layer_map_for_output, Space, Window};
-use smithay::input::pointer::{CursorImageAttributes, CursorImageStatus};
+use smithay::input::pointer::{CursorIcon, CursorImageAttributes, CursorImageStatus};
 use smithay::output::Output;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::render_elements;
 use smithay::utils::{IsAlive, Logical, Physical, Point, Rectangle, Scale, Transform};
-use smithay::wayland::compositor::with_states;
+use smithay::wayland::compositor::{
+    with_states, with_surface_tree_upward, SurfaceData, TraversalAction,
+};
 use smithay::wayland::fractional_scale::with_fractional_scale;
 use smithay::wayland::shell::wlr_layer::Layer as WlrLayer;
 
@@ -34,29 +38,67 @@ use super::util::lock_or_recover;
 pub const DEFAULT_CLEAR_COLOR: Color32F = Color32F::new(0.08, 0.09, 0.12, 1.0);
 pub const LOCK_CLEAR_COLOR: Color32F = Color32F::new(0.0, 0.0, 0.0, 1.0);
 
-/// Load the configured XCursor theme's default arrow cursor, falling back to a 16x16 RGBA arrow.
-pub fn load_fallback_cursor_buffer(theme_name: &str, size: u32) -> MemoryRenderBuffer {
-    let theme = xcursor::CursorTheme::load(theme_name);
-    if let Some(icon_path) = theme.load_icon("default") {
-        if let Ok(bytes) = std::fs::read(icon_path) {
-            if let Some(images) = xcursor::parser::parse_xcursor(&bytes) {
-                if let Some(best) = images
-                    .iter()
-                    .min_by_key(|img| (size as i32 - img.size as i32).abs())
-                {
-                    return MemoryRenderBuffer::from_slice(
-                        &best.pixels_rgba,
-                        Fourcc::Argb8888,
-                        (best.width as i32, best.height as i32),
-                        1,
-                        Transform::Normal,
-                        None,
-                    );
-                }
-            }
+/// Cached rendered cursor buffer along with its physical hotspot and buffer scale.
+#[derive(Debug, Clone)]
+pub struct CachedCursor {
+    pub buffer: MemoryRenderBuffer,
+    pub hotspot: Point<i32, Physical>,
+    pub scale: i32,
+}
+
+/// On-demand XCursor theme cache keyed by `(cursor_name, integer_scale)`.
+#[derive(Debug)]
+pub struct CursorCache {
+    theme_name: String,
+    base_size: u32,
+    theme: xcursor::CursorTheme,
+    entries: HashMap<(String, i32), CachedCursor>,
+}
+
+impl CursorCache {
+    /// Initialize a cursor cache for `theme_name` and logical `base_size`.
+    pub fn new(theme_name: impl Into<String>, base_size: u32) -> Self {
+        let theme_name = theme_name.into();
+        let base_size = base_size.max(1);
+        let theme = xcursor::CursorTheme::load(&theme_name);
+        Self {
+            theme_name,
+            base_size,
+            theme,
+            entries: HashMap::new(),
         }
     }
 
+    /// Return the cached buffer for `icon` at `integer_scale`, automatically invalidating
+    /// cached entries whenever `theme_name` or `base_size` changes.
+    pub fn get_or_load(
+        &mut self,
+        icon: CursorIcon,
+        integer_scale: i32,
+        theme_name: &str,
+        base_size: u32,
+    ) -> &CachedCursor {
+        let base_size = base_size.max(1);
+        if self.theme_name != theme_name || self.base_size != base_size {
+            self.theme_name = theme_name.to_string();
+            self.base_size = base_size;
+            self.theme = xcursor::CursorTheme::load(theme_name);
+            self.entries.clear();
+        }
+
+        let target_scale = integer_scale.max(1);
+        let key = (icon.name().to_string(), target_scale);
+        match self.entries.entry(key) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let loaded = load_cursor_for_icon(&self.theme, icon, base_size, target_scale);
+                entry.insert(loaded)
+            }
+        }
+    }
+}
+
+fn build_fallback_cursor_pixels() -> Vec<u8> {
     // Fallback 16x16 white/black arrow RGBA cursor when no XCursor theme is installed.
     let mut pixels = vec![0u8; 16 * 16 * 4];
     for y in 0..14usize {
@@ -70,14 +112,89 @@ pub fn load_fallback_cursor_buffer(theme_name: &str, size: u32) -> MemoryRenderB
             }
         }
     }
-    MemoryRenderBuffer::from_slice(
+    pixels
+}
+
+fn fallback_cached_cursor() -> CachedCursor {
+    let pixels = build_fallback_cursor_pixels();
+    let buffer = MemoryRenderBuffer::from_slice(
         &pixels,
         Fourcc::Argb8888,
         (16, 16),
         1,
         Transform::Normal,
         None,
-    )
+    );
+    CachedCursor {
+        buffer,
+        hotspot: Point::from((1, 1)),
+        scale: 1,
+    }
+}
+
+fn load_cursor_for_icon(
+    theme: &xcursor::CursorTheme,
+    icon: CursorIcon,
+    base_size: u32,
+    integer_scale: i32,
+) -> CachedCursor {
+    let integer_scale = integer_scale.max(1);
+    let target_px = base_size.saturating_mul(integer_scale as u32);
+    let candidates = std::iter::once(icon.name())
+        .chain(icon.alt_names().iter().copied())
+        .chain(["left_ptr", "default"]);
+
+    for name in candidates {
+        let Some(icon_path) = theme.load_icon(name) else {
+            continue;
+        };
+        let Ok(bytes) = std::fs::read(icon_path) else {
+            continue;
+        };
+        let Some(images) = xcursor::parser::parse_xcursor(&bytes) else {
+            continue;
+        };
+        let Some(best) = images
+            .iter()
+            .filter(|img| {
+                img.width > 0
+                    && img.height > 0
+                    && usize::try_from(img.width)
+                        .ok()
+                        .and_then(|w| {
+                            usize::try_from(img.height)
+                                .ok()
+                                .and_then(|h| w.checked_mul(h))
+                        })
+                        .and_then(|px| px.checked_mul(4))
+                        .is_some_and(|need| img.pixels_rgba.len() >= need)
+            })
+            .min_by_key(|img| (target_px as i32 - img.size as i32).abs())
+        else {
+            continue;
+        };
+
+        let buf_scale = if best.size > 0 && base_size > 0 {
+            ((f64::from(best.size) / f64::from(base_size)).round() as i32).clamp(1, integer_scale)
+        } else {
+            integer_scale
+        };
+        let buffer = MemoryRenderBuffer::from_slice(
+            &best.pixels_rgba,
+            Fourcc::Argb8888,
+            (best.width as i32, best.height as i32),
+            buf_scale,
+            Transform::Normal,
+            None,
+        );
+        return CachedCursor {
+            buffer,
+            hotspot: Point::from((best.xhot as i32, best.yhot as i32)),
+            scale: buf_scale,
+        };
+    }
+
+    fallback_cached_cursor()
 }
 
 render_elements! {
@@ -99,13 +216,17 @@ where
     }
 }
 
-/// Build cursor and DnD render elements positioned relative to `output`.
-pub fn collect_pointer_and_dnd_elements<R>(
+/// Build cursor and DnD render elements using [`CursorCache`] for themed, HiDPI-scaled cursors.
+#[allow(clippy::too_many_arguments)]
+pub fn collect_pointer_and_dnd_elements_with_cache<R>(
     output_geo: Rectangle<i32, Logical>,
     scale: Scale<f64>,
+    integer_scale: i32,
     pointer_location: Point<f64, Logical>,
     cursor_status: &CursorImageStatus,
-    software_cursor: Option<&MemoryRenderBuffer>,
+    cursor_cache: Option<&mut CursorCache>,
+    cursor_theme: &str,
+    cursor_size: u32,
     dnd_icon: Option<&DndIcon>,
     renderer: &mut R,
 ) -> Vec<KansoRenderElements<R>>
@@ -122,13 +243,19 @@ where
 
     match cursor_status {
         CursorImageStatus::Hidden => {}
-        CursorImageStatus::Named(_) => {
-            if let Some(buffer) = software_cursor {
-                let pos = rel_cursor.to_physical(scale);
+        CursorImageStatus::Named(icon) => {
+            if let Some(cache) = cursor_cache {
+                let cached = cache.get_or_load(*icon, integer_scale, cursor_theme, cursor_size);
+                let buf_scale = f64::from(cached.scale.max(1));
+                let hotspot_logical = Point::<f64, Logical>::from((
+                    f64::from(cached.hotspot.x) / buf_scale,
+                    f64::from(cached.hotspot.y) / buf_scale,
+                ));
+                let pos = (rel_cursor - hotspot_logical).to_physical(scale);
                 if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
                     renderer,
                     pos,
-                    buffer,
+                    &cached.buffer,
                     None,
                     None,
                     None,
@@ -266,6 +393,27 @@ where
     (elements, DEFAULT_CLEAR_COLOR)
 }
 
+fn update_surface_scanout_and_scale(
+    surface: &WlSurface,
+    surf_states: &SurfaceData,
+    output: &Output,
+    states: &RenderElementStates,
+) {
+    let primary = update_surface_primary_scanout_output(
+        surface,
+        output,
+        surf_states,
+        None,
+        states,
+        default_primary_scanout_output_compare,
+    );
+    if let Some(ref out) = primary {
+        with_fractional_scale(surf_states, |fs| {
+            fs.set_preferred_scale(out.current_scale().fractional_scale());
+        });
+    }
+}
+
 /// Update primary scanout outputs and send `wl_surface.frame` callbacks on `output`.
 pub fn post_repaint_output(
     locked: bool,
@@ -280,8 +428,18 @@ pub fn post_repaint_output(
     if locked {
         if let Some(mo) = outputs.iter().find(|o| &o.output == output) {
             if let Some(ref lock_surface) = mo.lock_surface {
+                let root = lock_surface.wl_surface();
+                with_surface_tree_upward(
+                    root,
+                    (),
+                    |_, _, _| TraversalAction::DoChildren(()),
+                    |surface, surf_states, _| {
+                        update_surface_scanout_and_scale(surface, surf_states, output, states);
+                    },
+                    |_, _, _| true,
+                );
                 send_frames_surface_tree(
-                    lock_surface.wl_surface(),
+                    root,
                     output,
                     time,
                     throttle,
@@ -294,19 +452,7 @@ pub fn post_repaint_output(
 
     for window in space.elements() {
         window.with_surfaces(|surface, surf_states| {
-            let primary = update_surface_primary_scanout_output(
-                surface,
-                output,
-                surf_states,
-                None,
-                states,
-                default_primary_scanout_output_compare,
-            );
-            if let Some(ref out) = primary {
-                with_fractional_scale(surf_states, |fs| {
-                    fs.set_preferred_scale(out.current_scale().fractional_scale());
-                });
-            }
+            update_surface_scanout_and_scale(surface, surf_states, output, states);
         });
         if space.outputs_for_element(window).contains(output) {
             window.send_frame(output, time, throttle, surface_primary_scanout_output);
@@ -316,19 +462,7 @@ pub fn post_repaint_output(
     let map = layer_map_for_output(output);
     for layer in map.layers() {
         layer.with_surfaces(|surface, surf_states| {
-            let primary = update_surface_primary_scanout_output(
-                surface,
-                output,
-                surf_states,
-                None,
-                states,
-                default_primary_scanout_output_compare,
-            );
-            if let Some(ref out) = primary {
-                with_fractional_scale(surf_states, |fs| {
-                    fs.set_preferred_scale(out.current_scale().fractional_scale());
-                });
-            }
+            update_surface_scanout_and_scale(surface, surf_states, output, states);
         });
         layer.send_frame(output, time, throttle, surface_primary_scanout_output);
     }
@@ -336,11 +470,33 @@ pub fn post_repaint_output(
 
 /// Collect presentation feedback objects for surfaces rendered on `output`.
 pub fn take_output_presentation_feedback(
+    locked: bool,
+    outputs: &[ManagedOutput],
     output: &Output,
     space: &Space<Window>,
     render_element_states: &RenderElementStates,
 ) -> OutputPresentationFeedback {
     let mut feedback = OutputPresentationFeedback::new(output);
+    if locked {
+        if let Some(mo) = outputs.iter().find(|o| &o.output == output) {
+            if let Some(ref lock_surface) = mo.lock_surface {
+                take_presentation_feedback_surface_tree(
+                    lock_surface.wl_surface(),
+                    &mut feedback,
+                    surface_primary_scanout_output,
+                    |surface, _| {
+                        surface_presentation_feedback_flags_from_states(
+                            surface,
+                            None,
+                            render_element_states,
+                        )
+                    },
+                );
+            }
+        }
+        return feedback;
+    }
+
     for window in space.elements() {
         if space.outputs_for_element(window).contains(output) {
             window.take_presentation_feedback(
@@ -371,4 +527,31 @@ pub fn take_output_presentation_feedback(
         );
     }
     feedback
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_cache_invalidation_and_fallback() {
+        let mut cache = CursorCache::new("kanso-nonexistent-theme-a", 24);
+        {
+            let first = cache.get_or_load(CursorIcon::Default, 2, "kanso-nonexistent-theme-a", 24);
+            assert_eq!(first.hotspot, Point::from((1, 1)));
+            assert_eq!(first.scale, 1);
+        }
+        assert_eq!(cache.entries.len(), 1);
+
+        let _ = cache.get_or_load(CursorIcon::Pointer, 2, "kanso-nonexistent-theme-a", 24);
+        assert_eq!(cache.entries.len(), 2);
+
+        // Changing base size clears prior entries.
+        let _ = cache.get_or_load(CursorIcon::Default, 2, "kanso-nonexistent-theme-a", 32);
+        assert_eq!(cache.entries.len(), 1);
+
+        // Changing theme clears prior entries.
+        let _ = cache.get_or_load(CursorIcon::Default, 1, "kanso-nonexistent-theme-b", 32);
+        assert_eq!(cache.entries.len(), 1);
+    }
 }

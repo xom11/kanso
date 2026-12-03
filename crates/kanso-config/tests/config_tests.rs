@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 use kanso_config::{
     expand_tilde_with_home, format_errors, load_and_validate, load_from_str, load_launcher_toml,
     parse_candidate_chain, parse_launcher_toml, ActionConfig, AutostartCommand, AutostartConfig,
-    ConfigError, DecorationMode, EdgeConfig, KeyCombo, LaunchMode, Modifiers, MruScope,
-    OutputModeConfig, ScrollMethod, TriggerPhase,
+    ConfigError, DecorationMode, EdgeConfig, KeyCombo, LaunchMode, LauncherAppDetails,
+    LauncherAppSpec, LauncherConfig, Modifiers, MruScope, OutputModeConfig, ScrollMethod,
+    TriggerPhase,
 };
 use tempfile::TempDir;
 
@@ -52,11 +53,14 @@ fn empty_config_uses_exact_defaults() {
     assert!((cfg.outputs.scale_rules[1].scale - 1.25).abs() < f64::EPSILON);
     assert!((validated.scale_for_width(3840) - 2.0).abs() < f64::EPSILON);
     assert!((validated.scale_for_width(2560) - 1.25).abs() < f64::EPSILON);
+    assert_eq!(cfg.outputs.on_external_connected_cmd, None);
 
     assert_eq!(cfg.idle.blank_when_locked_secs, 10);
     assert_eq!(cfg.idle.lock_secs, 3600);
     assert_eq!(cfg.idle.blank_secs, 3610);
     assert_eq!(cfg.idle.suspend_secs, 3620);
+    assert_eq!(cfg.idle.fade_cmd, None);
+    assert!(cfg.idle.caffeine_inhibit_logind);
 
     assert!(cfg.hardware.drm_devices.is_empty());
     assert!(cfg.hardware.explicit_sync);
@@ -67,6 +71,15 @@ fn empty_config_uses_exact_defaults() {
     assert!(cfg.xwayland.satellite);
     assert_eq!(cfg.xwayland.binary, "xwayland-satellite");
     assert!(cfg.launcher.is_none());
+    let default_launcher = LauncherConfig::default();
+    assert_eq!(default_launcher.file, None);
+    assert!(default_launcher.apps.is_empty());
+    assert_eq!(default_launcher.command_template, None);
+    assert_eq!(default_launcher.default_launch, LaunchMode::Confirm);
+    assert_eq!(default_launcher.confirm_timeout_ms, 2000);
+    assert!(default_launcher.toggle_to_previous);
+    assert!(default_launcher.confirm_notify);
+    assert_eq!(default_launcher.confirm_notify_cmd, None);
     assert!(cfg.env.is_empty());
     assert!(cfg.autostart.is_empty());
     assert!(validated.autostart.is_empty());
@@ -85,10 +98,14 @@ fn unknown_fields_rejected_everywhere() {
         "[hardware]\nforce_gpu = true\n",
         "[xwayland]\nport = 1\n",
         "[launcher]\nunknown = \"x\"\n",
+        "[launcher.apps.\"ctrl+super+alt+x\"]\nbad = 1\n",
+        "[launcher.apps.\"ctrl+super+alt+x\"]\napp = \"Foot\"\nbad = 1\n",
+        "[launcher.apps]\n\"ctrl+super+alt+x\" = 42\n",
         "[[keybind]]\nkey = \"W-q\"\naction = \"close\"\nextra = true\n",
         "[[keybind]]\nkey = \"W-Left\"\naction = { snap = { edge = \"left\", extra = 1 } }\n",
         "[[keybind]]\nkey = \"W-1\"\naction = { send_to_workspace = { workspace = 1, bogus = true } }\n",
         "[[keybind]]\nkey = \"W-p\"\naction = { launch_app = { candidates = [\"foot\"], extra = 1 } }\n",
+        "[[keybind]]\nkey = \"W-l\"\naction = { lock = { skip_fade = true, extra = 1 } }\n",
         "[[window_rule]]\napp_id = \"foot\"\nopacity = 0.9\n",
         "[[autostart]]\nexec = [\"swaync\"]\nextra = true\n",
     ];
@@ -411,6 +428,29 @@ launch = "confirm"
 
     let bad_table_field = "\"a\" = { app = \"Foot\", extra = 1 }\n";
     assert!(parse_launcher_toml(bad_table_field, Path::new("launch-app.toml")).is_err());
+
+    let shared_with_ui_sections = r#"
+launch = "confirm"
+"ctrl+super+alt+t" = "Foot"
+
+[keyboard]
+layout = "us"
+repeat_rate = 35
+
+[tray]
+enabled = true
+show_clock = false
+"#;
+    let parsed_shared =
+        parse_launcher_toml(shared_with_ui_sections, Path::new("launch-app.toml")).unwrap();
+    assert_eq!(parsed_shared.entries.len(), 1);
+    assert_eq!(
+        parsed_shared.entries["ctrl+super+alt+t"].candidates,
+        vec!["Foot"]
+    );
+
+    let bad_chord_table = "\"ctrl+super+alt+x\" = { wrong = true }\n";
+    assert!(parse_launcher_toml(bad_chord_table, Path::new("launch-app.toml")).is_err());
 }
 
 #[test]
@@ -652,6 +692,40 @@ fn example_config_toml_is_strictly_valid() {
             edge: EdgeConfig::Left
         }
     );
+
+    // Check built-in `[launcher]` defaults & inline `[launcher.apps]`.
+    let launcher = validated.config.launcher.as_ref().unwrap();
+    assert_eq!(launcher.default_launch, LaunchMode::Confirm);
+    assert_eq!(launcher.confirm_timeout_ms, 2000);
+    assert!(launcher.toggle_to_previous);
+    assert!(launcher.confirm_notify);
+    assert_eq!(launcher.command_template, None);
+    assert_eq!(
+        validated
+            .lookup_keybind(
+                &KeyCombo::parse("ctrl+super+alt+t").unwrap(),
+                TriggerPhase::Press
+            )
+            .unwrap()
+            .action,
+        ActionConfig::LaunchApp {
+            candidates: vec!["kitty".to_string(), "Terminal".to_string()],
+            launch_mode: LaunchMode::Confirm,
+        }
+    );
+    assert_eq!(
+        validated
+            .lookup_keybind(
+                &KeyCombo::parse("ctrl+super+alt+n").unwrap(),
+                TriggerPhase::Press
+            )
+            .unwrap()
+            .action,
+        ActionConfig::LaunchApp {
+            candidates: vec!["Alacritty".to_string()],
+            launch_mode: LaunchMode::Always,
+        }
+    );
 }
 
 #[test]
@@ -871,5 +945,366 @@ fn autostart_rejects_invalid_combinations() {
             field: "autostart",
             ..
         } if path == &canonical_bad
+    )));
+}
+
+#[test]
+fn new_idle_outputs_fields_and_action_shorthands_parse_and_validate() {
+    let raw = r#"
+[outputs]
+on_external_connected_cmd = "~/.local/bin/on-ext"
+
+[idle]
+fade_cmd = "brightnessctl -s set 10%"
+caffeine_inhibit_logind = false
+
+[[keybind]]
+key = "W-l"
+action = "lock"
+
+[[keybind]]
+key = "W-S-l"
+action = { lock = { skip_fade = true } }
+
+[[keybind]]
+key = "W-A-l"
+action = { lock = {} }
+
+[[keybind]]
+key = "W-S-u"
+action = "unminimize_last"
+
+[[keybind]]
+key = "W-Page_Down"
+action = "next_workspace"
+
+[[keybind]]
+key = "W-Page_Up"
+action = "previous_workspace"
+"#;
+
+    let validated = load_from_str(raw, Path::new("/tmp/virtual/config.toml")).unwrap();
+    assert_eq!(
+        validated
+            .config
+            .outputs
+            .on_external_connected_cmd
+            .as_deref(),
+        Some("~/.local/bin/on-ext")
+    );
+    assert_eq!(
+        validated.config.idle.fade_cmd.as_deref(),
+        Some("brightnessctl -s set 10%")
+    );
+    assert!(!validated.config.idle.caffeine_inhibit_logind);
+
+    assert_eq!(
+        validated
+            .lookup_keybind(&KeyCombo::parse("W-l").unwrap(), TriggerPhase::Press)
+            .unwrap()
+            .action,
+        ActionConfig::Lock { skip_fade: false }
+    );
+    assert_eq!(
+        validated
+            .lookup_keybind(&KeyCombo::parse("W-S-l").unwrap(), TriggerPhase::Press)
+            .unwrap()
+            .action,
+        ActionConfig::Lock { skip_fade: true }
+    );
+    assert_eq!(
+        validated
+            .lookup_keybind(&KeyCombo::parse("W-A-l").unwrap(), TriggerPhase::Press)
+            .unwrap()
+            .action,
+        ActionConfig::Lock { skip_fade: false }
+    );
+    assert_eq!(
+        validated
+            .lookup_keybind(&KeyCombo::parse("W-S-u").unwrap(), TriggerPhase::Press)
+            .unwrap()
+            .action,
+        ActionConfig::UnminimizeLast
+    );
+    assert_eq!(
+        validated
+            .lookup_keybind(
+                &KeyCombo::parse("W-Page_Down").unwrap(),
+                TriggerPhase::Press
+            )
+            .unwrap()
+            .action,
+        ActionConfig::NextWorkspace
+    );
+    assert_eq!(
+        validated
+            .lookup_keybind(&KeyCombo::parse("W-Page_Up").unwrap(), TriggerPhase::Press)
+            .unwrap()
+            .action,
+        ActionConfig::PreviousWorkspace
+    );
+
+    // Blank commands are rejected cleanly.
+    for (bad_cfg, expected_field) in [
+        (
+            "[outputs]\non_external_connected_cmd = \"   \"\n",
+            "outputs.on_external_connected_cmd",
+        ),
+        ("[idle]\nfade_cmd = \"\"\n", "idle.fade_cmd"),
+    ] {
+        let errs = load_from_str(bad_cfg, Path::new("/tmp/virtual/config.toml")).unwrap_err();
+        assert!(
+            errs.iter().any(|e| matches!(
+                e,
+                ConfigError::InvalidValue { field, .. } if *field == expected_field
+            )),
+            "expected InvalidValue `{expected_field}`, got: {errs:?}"
+        );
+    }
+}
+
+#[test]
+fn inline_launcher_apps_and_defaults_parse_merge_and_override() {
+    let raw = r#"
+[launcher]
+default_launch = "always"
+confirm_timeout_ms = 1500
+toggle_to_previous = false
+confirm_notify = false
+confirm_notify_cmd = "notify-send {app}"
+
+[launcher.apps]
+"C-W-A-t" = "kitty || Terminal"
+"C-W-A-b" = { app = "Firefox" }
+"C-W-A-n" = { app = "Alacritty", launch = "never" }
+
+[[keybind]]
+key = "C-W-A-n"
+action = "close"
+"#;
+
+    let validated = load_from_str(raw, Path::new("/tmp/virtual/config.toml")).unwrap();
+    let launcher = validated.config.launcher.as_ref().unwrap();
+    assert_eq!(launcher.command_template, None);
+    assert_eq!(launcher.default_launch, LaunchMode::Always);
+    assert_eq!(launcher.confirm_timeout_ms, 1500);
+    assert!(!launcher.toggle_to_previous);
+    assert!(!launcher.confirm_notify);
+    assert_eq!(
+        launcher.confirm_notify_cmd.as_deref(),
+        Some("notify-send {app}")
+    );
+    assert_eq!(
+        launcher.apps.get("C-W-A-t"),
+        Some(&LauncherAppSpec::Chain("kitty || Terminal".to_string()))
+    );
+    assert_eq!(
+        launcher.apps.get("C-W-A-b"),
+        Some(&LauncherAppSpec::Detailed(LauncherAppDetails {
+            app: "Firefox".to_string(),
+            launch: None,
+        }))
+    );
+    assert_eq!(
+        launcher.apps.get("C-W-A-n"),
+        Some(&LauncherAppSpec::Detailed(LauncherAppDetails {
+            app: "Alacritty".to_string(),
+            launch: Some(LaunchMode::Never),
+        }))
+    );
+
+    let table = validated.launcher_table.as_ref().unwrap();
+    assert_eq!(table.default_launch, LaunchMode::Always);
+    assert_eq!(table.entries.len(), 3);
+    assert_eq!(
+        validated
+            .lookup_keybind(&KeyCombo::parse("C-W-A-t").unwrap(), TriggerPhase::Press)
+            .unwrap()
+            .action,
+        ActionConfig::LaunchApp {
+            candidates: vec!["kitty".to_string(), "Terminal".to_string()],
+            launch_mode: LaunchMode::Always,
+        }
+    );
+    assert_eq!(
+        validated
+            .lookup_keybind(&KeyCombo::parse("C-W-A-b").unwrap(), TriggerPhase::Press)
+            .unwrap()
+            .action,
+        ActionConfig::LaunchApp {
+            candidates: vec!["Firefox".to_string()],
+            launch_mode: LaunchMode::Always,
+        }
+    );
+    // Explicit `[[keybind]]` overrides inline `[launcher.apps]` on Press.
+    assert_eq!(
+        validated
+            .lookup_keybind(&KeyCombo::parse("C-W-A-n").unwrap(), TriggerPhase::Press)
+            .unwrap()
+            .action,
+        ActionConfig::Close
+    );
+}
+
+#[test]
+fn inline_launcher_apps_merge_with_external_file_and_includes() {
+    let dir = TempDir::new().unwrap();
+    let launch_file = write_file(
+        dir.path(),
+        "launch-app.toml",
+        r#"
+launch = "confirm"
+"ctrl+super+alt+a" = "Anki"
+"ctrl+super+alt+b" = "OldBrowser"
+"C-W-A-c" = "OldEditor"
+"#,
+    );
+    let inc_file = write_file(
+        dir.path(),
+        "conf.d/launcher.toml",
+        r#"
+[launcher]
+default_launch = "always"
+
+[launcher.apps]
+"ctrl+super+alt+b" = "Firefox"
+"ctrl+super+alt+d" = "Dolphin"
+"#,
+    );
+    let root = write_file(
+        dir.path(),
+        "config.toml",
+        r#"
+include = ["conf.d/*.toml"]
+
+[launcher]
+file = "launch-app.toml"
+
+[launcher.apps]
+"ctrl+super+alt+c" = { app = "Zed", launch = "never" }
+"ctrl+super+alt+d" = "Nautilus"
+"#,
+    );
+
+    let validated = load_and_validate(&root).unwrap();
+    let table = validated.launcher_table.as_ref().unwrap();
+    // External `launch-app.toml` entry not overridden survives.
+    assert_eq!(
+        validated
+            .lookup_keybind(
+                &KeyCombo::parse("ctrl+super+alt+a").unwrap(),
+                TriggerPhase::Press
+            )
+            .unwrap()
+            .action,
+        ActionConfig::LaunchApp {
+            candidates: vec!["Anki".to_string()],
+            launch_mode: LaunchMode::Confirm,
+        }
+    );
+    // Included `[launcher.apps]` overrides external file and inherits `default_launch = "always"`.
+    assert_eq!(
+        validated
+            .lookup_keybind(
+                &KeyCombo::parse("ctrl+super+alt+b").unwrap(),
+                TriggerPhase::Press
+            )
+            .unwrap()
+            .action,
+        ActionConfig::LaunchApp {
+            candidates: vec!["Firefox".to_string()],
+            launch_mode: LaunchMode::Always,
+        }
+    );
+    // Inline `"ctrl+super+alt+c"` overrides `"C-W-A-c"` in external file cleanly.
+    assert!(!table.entries.contains_key("C-W-A-c"));
+    assert_eq!(
+        validated
+            .lookup_keybind(&KeyCombo::parse("C-W-A-c").unwrap(), TriggerPhase::Press)
+            .unwrap()
+            .action,
+        ActionConfig::LaunchApp {
+            candidates: vec!["Zed".to_string()],
+            launch_mode: LaunchMode::Never,
+        }
+    );
+    // Main config `[launcher.apps]` overrides included `[launcher.apps]` for the same chord.
+    assert_eq!(
+        validated
+            .lookup_keybind(
+                &KeyCombo::parse("ctrl+super+alt+d").unwrap(),
+                TriggerPhase::Press
+            )
+            .unwrap()
+            .action,
+        ActionConfig::LaunchApp {
+            candidates: vec!["Nautilus".to_string()],
+            launch_mode: LaunchMode::Always,
+        }
+    );
+
+    let watched = validated.watched_files();
+    assert!(watched.contains(&fs::canonicalize(&launch_file).unwrap()));
+    assert!(watched.contains(&fs::canonicalize(&inc_file).unwrap()));
+    assert!(watched.contains(&fs::canonicalize(&root).unwrap()));
+}
+
+#[test]
+fn launcher_validation_rejects_bad_timeout_blank_cmds_and_invalid_entries() {
+    let scalar_cases = [
+        (
+            "[launcher]\nconfirm_timeout_ms = 0\n",
+            "launcher.confirm_timeout_ms",
+        ),
+        (
+            "[launcher]\ncommand_template = \"   \"\n",
+            "launcher.command_template",
+        ),
+        (
+            "[launcher]\nconfirm_notify_cmd = \"\"\n",
+            "launcher.confirm_notify_cmd",
+        ),
+    ];
+    for (raw, expected_field) in scalar_cases {
+        let errs = load_from_str(raw, Path::new("/tmp/virtual/config.toml")).unwrap_err();
+        assert!(
+            errs.iter().any(|e| matches!(
+                e,
+                ConfigError::InvalidValue { field, .. } if *field == expected_field
+            )),
+            "expected InvalidValue `{expected_field}` for:\n{raw}\ngot: {errs:?}"
+        );
+    }
+
+    let entry_cases = [
+        "[launcher.apps]\n\"\" = \"Foot\"\n",
+        "[launcher.apps]\n\"   \" = \"Foot\"\n",
+        "[launcher.apps]\n\"W-a\" = \"Foot || \"\n",
+        "[launcher.apps]\n\"W-a\" = { app = \"\" }\n",
+        "[launcher.apps]\n\"Invalid+NotARealKey\" = \"Foot\"\n",
+    ];
+    for raw in entry_cases {
+        let errs = load_from_str(raw, Path::new("/tmp/virtual/config.toml")).unwrap_err();
+        assert!(
+            errs.iter()
+                .any(|e| matches!(e, ConfigError::InvalidLauncherEntry { .. })),
+            "expected InvalidLauncherEntry for:\n{raw}\ngot: {errs:?}"
+        );
+    }
+
+    // Invalid inline chord alongside valid external `launcher.file` reports root config path.
+    let dir = TempDir::new().unwrap();
+    write_file(dir.path(), "launch-app.toml", "\"W-f\" = \"Foot\"\n");
+    let root = write_file(
+        dir.path(),
+        "config.toml",
+        "[launcher]\nfile = \"launch-app.toml\"\n[launcher.apps]\n\"Invalid+Key\" = \"Kitty\"\n",
+    );
+    let canonical_root = fs::canonicalize(&root).unwrap();
+    let errs = load_and_validate(&root).unwrap_err();
+    assert!(errs.iter().any(|e| matches!(
+        e,
+        ConfigError::InvalidLauncherEntry { path, chord, .. }
+            if path == &canonical_root && chord == "Invalid+Key"
     )));
 }

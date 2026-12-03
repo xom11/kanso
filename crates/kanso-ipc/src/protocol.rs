@@ -63,6 +63,7 @@ pub struct WorkspaceInfo {
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
     GetVersion,
+    GetStatus,
     GetOutputs,
     GetWindows,
     GetWorkspaces,
@@ -79,7 +80,10 @@ pub enum Request {
     },
     ToggleMaximize,
     ToggleFullscreen,
+    UnminimizeLast,
     MruPingPong,
+    NextWindow,
+    PreviousWindow,
     GoToWorkspace {
         workspace: u8,
     },
@@ -97,6 +101,15 @@ pub enum Request {
     SetCaffeine {
         #[serde(default)]
         enabled: Option<bool>,
+    },
+    Lock {
+        #[serde(default)]
+        skip_fade: bool,
+    },
+    LaunchApp {
+        candidates: Vec<String>,
+        #[serde(default)]
+        launch_mode: Option<String>,
     },
     ReloadConfig,
     Quit,
@@ -107,6 +120,7 @@ pub enum Request {
 #[serde(tag = "cmd", rename_all = "snake_case", deny_unknown_fields)]
 enum RawRequest {
     GetVersion,
+    GetStatus,
     GetOutputs,
     GetWindows,
     GetWorkspaces,
@@ -123,7 +137,10 @@ enum RawRequest {
     },
     ToggleMaximize,
     ToggleFullscreen,
+    UnminimizeLast,
     MruPingPong,
+    NextWindow,
+    PreviousWindow,
     GoToWorkspace {
         workspace: u8,
     },
@@ -142,6 +159,15 @@ enum RawRequest {
         #[serde(default)]
         enabled: Option<bool>,
     },
+    Lock {
+        #[serde(default)]
+        skip_fade: bool,
+    },
+    LaunchApp {
+        candidates: Vec<String>,
+        #[serde(default)]
+        launch_mode: Option<String>,
+    },
     ReloadConfig,
     Quit,
     Subscribe,
@@ -151,6 +177,7 @@ impl From<RawRequest> for Request {
     fn from(raw: RawRequest) -> Self {
         match raw {
             RawRequest::GetVersion => Self::GetVersion,
+            RawRequest::GetStatus => Self::GetStatus,
             RawRequest::GetOutputs => Self::GetOutputs,
             RawRequest::GetWindows => Self::GetWindows,
             RawRequest::GetWorkspaces => Self::GetWorkspaces,
@@ -160,7 +187,10 @@ impl From<RawRequest> for Request {
             RawRequest::SnapWindow { edge } => Self::SnapWindow { edge },
             RawRequest::ToggleMaximize => Self::ToggleMaximize,
             RawRequest::ToggleFullscreen => Self::ToggleFullscreen,
+            RawRequest::UnminimizeLast => Self::UnminimizeLast,
             RawRequest::MruPingPong => Self::MruPingPong,
+            RawRequest::NextWindow => Self::NextWindow,
+            RawRequest::PreviousWindow => Self::PreviousWindow,
             RawRequest::GoToWorkspace { workspace } => Self::GoToWorkspace { workspace },
             RawRequest::SendToWorkspace { workspace, follow } => {
                 Self::SendToWorkspace { workspace, follow }
@@ -168,6 +198,14 @@ impl From<RawRequest> for Request {
             RawRequest::SetOutputMode { mode } => Self::SetOutputMode { mode },
             RawRequest::SetDpms { enabled } => Self::SetDpms { enabled },
             RawRequest::SetCaffeine { enabled } => Self::SetCaffeine { enabled },
+            RawRequest::Lock { skip_fade } => Self::Lock { skip_fade },
+            RawRequest::LaunchApp {
+                candidates,
+                launch_mode,
+            } => Self::LaunchApp {
+                candidates,
+                launch_mode,
+            },
             RawRequest::ReloadConfig => Self::ReloadConfig,
             RawRequest::Quit => Self::Quit,
             RawRequest::Subscribe => Self::Subscribe,
@@ -190,13 +228,17 @@ impl<'de> Deserialize<'de> for Request {
         let is_unit_variant = matches!(
             req,
             Self::GetVersion
+                | Self::GetStatus
                 | Self::GetOutputs
                 | Self::GetWindows
                 | Self::GetWorkspaces
                 | Self::GetFocusedWindow
                 | Self::ToggleMaximize
                 | Self::ToggleFullscreen
+                | Self::UnminimizeLast
                 | Self::MruPingPong
+                | Self::NextWindow
+                | Self::PreviousWindow
                 | Self::ReloadConfig
                 | Self::Quit
                 | Self::Subscribe
@@ -221,6 +263,12 @@ pub enum Response {
     Version {
         protocol_version: u32,
         kanso_version: String,
+    },
+    Status {
+        locked: bool,
+        dpms_on: bool,
+        caffeine: bool,
+        output_mode: String,
     },
     Outputs {
         outputs: Vec<OutputInfo>,
@@ -262,6 +310,11 @@ pub enum Event {
     OutputChanged {
         outputs: Vec<OutputInfo>,
     },
+    OutputHotplugged {
+        name: String,
+        is_internal: bool,
+        connected: bool,
+    },
     LockStateChanged {
         locked: bool,
     },
@@ -272,6 +325,10 @@ pub enum Event {
     },
     CaffeineChanged {
         enabled: bool,
+    },
+    LaunchConfirmPending {
+        app: String,
+        timeout_ms: u64,
     },
 }
 

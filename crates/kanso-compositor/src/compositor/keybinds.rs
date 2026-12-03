@@ -8,7 +8,6 @@ use smithay::input::keyboard::{keysyms, Keysym, KeysymHandle, ModifiersState};
 use tracing::{debug, info, warn};
 
 use super::backend::BackendOps;
-use super::launcher::{resolve_and_launch_candidates, LaunchOutcome};
 use super::state::KansoState;
 use super::util::{convert_edge, convert_output_mode, spawn_command, spawn_shell};
 
@@ -180,16 +179,11 @@ impl<B: BackendOps + 'static> KansoState<B> {
     /// Execute a single configured [`ActionConfig`] against compositor state.
     pub fn execute_action(&mut self, action: ActionConfig) {
         if self.power.is_locked() {
-            match &action {
-                ActionConfig::Quit | ActionConfig::ReloadConfig => {}
-                _ => {
-                    debug!(
-                        ?action,
-                        "ignoring compositor keybind while session is locked"
-                    );
-                    return;
-                }
-            }
+            debug!(
+                ?action,
+                "ignoring compositor keybind while session is locked"
+            );
+            return;
         }
 
         match action {
@@ -221,6 +215,13 @@ impl<B: BackendOps + 'static> KansoState<B> {
                     self.set_window_minimized(id, true);
                 }
             }
+            ActionConfig::UnminimizeLast => {
+                let prev_ws = self.wm.active_workspace().get();
+                if self.wm.unminimize_last().is_some() {
+                    self.sync_wm_to_wayland();
+                    self.broadcast_workspace_change_if_needed(prev_ws);
+                }
+            }
             ActionConfig::ToggleAlwaysOnTop => {
                 if let Some(id) = self.wm.focused_window() {
                     if let Err(err) = self.wm.toggle_always_on_top(id) {
@@ -236,24 +237,36 @@ impl<B: BackendOps + 'static> KansoState<B> {
                 }
             }
             ActionConfig::MruPingPong => {
+                let prev_ws = self.wm.active_workspace().get();
                 if self.wm.mru_ping_pong().is_some() {
                     self.sync_wm_to_wayland();
+                    self.broadcast_workspace_change_if_needed(prev_ws);
                 }
             }
             ActionConfig::NextWindow => {
+                let prev_ws = self.wm.active_workspace().get();
                 if self.wm.mru_cycle(1).is_some() {
                     self.sync_wm_to_wayland();
+                    self.broadcast_workspace_change_if_needed(prev_ws);
                 }
             }
             ActionConfig::PreviousWindow => {
+                let prev_ws = self.wm.active_workspace().get();
                 if self.wm.mru_cycle(-1).is_some() {
                     self.sync_wm_to_wayland();
+                    self.broadcast_workspace_change_if_needed(prev_ws);
                 }
             }
             ActionConfig::GoToWorkspace(raw_ws) => {
                 if let Err(err) = self.go_to_workspace(raw_ws) {
                     warn!(error = %err, workspace = raw_ws, "go_to_workspace failed");
                 }
+            }
+            ActionConfig::NextWorkspace => {
+                self.switch_workspace_relative(1);
+            }
+            ActionConfig::PreviousWorkspace => {
+                self.switch_workspace_relative(-1);
             }
             ActionConfig::SendToWorkspace { workspace, follow } => {
                 if let Some(id) = self.wm.focused_window() {
@@ -265,6 +278,9 @@ impl<B: BackendOps + 'static> KansoState<B> {
             ActionConfig::SetOutputMode(mode_cfg) => {
                 let mode = convert_output_mode(mode_cfg);
                 self.set_output_mode(mode);
+            }
+            ActionConfig::Lock { skip_fade } => {
+                self.lock_session(skip_fade);
             }
             ActionConfig::ReloadConfig => {
                 if let Err(err) = self.reload_config() {
@@ -282,21 +298,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
                 candidates,
                 launch_mode,
             } => {
-                let env = self.spawn_env();
-                let launcher_cfg = self.config.config.launcher.clone();
-                match resolve_and_launch_candidates(
-                    &candidates,
-                    launch_mode,
-                    launcher_cfg.as_ref(),
-                    &self.wm,
-                    &env,
-                ) {
-                    LaunchOutcome::FocusWindow(id) => {
-                        let _ = self.wm.focus_window(id);
-                        self.sync_wm_to_wayland();
-                    }
-                    LaunchOutcome::Spawned | LaunchOutcome::NoOp => {}
-                }
+                self.launch_app_candidates(&candidates, launch_mode);
             }
         }
     }
@@ -369,15 +371,15 @@ impl<B: BackendOps + 'static> KansoState<B> {
             return Err(err.to_string());
         }
         self.sync_wm_to_wayland();
-        if prev != ws.get() {
-            let output_name = self.primary_enabled_output().map(|o| o.name());
-            self.ipc.broadcast_event(&Event::WorkspaceChanged {
-                workspace: ws.get(),
-                previous: Some(prev),
-                output: output_name,
-            });
-        }
+        self.broadcast_workspace_change_if_needed(prev);
         Ok(())
+    }
+
+    pub fn switch_workspace_relative(&mut self, delta: isize) {
+        let prev = self.wm.active_workspace().get();
+        let _ = self.wm.switch_workspace_relative(delta);
+        self.sync_wm_to_wayland();
+        self.broadcast_workspace_change_if_needed(prev);
     }
 
     pub fn send_window_to_workspace(
@@ -394,16 +396,20 @@ impl<B: BackendOps + 'static> KansoState<B> {
             return Err(err.to_string());
         }
         self.sync_wm_to_wayland();
-        let now = self.wm.active_workspace().get();
-        if prev != now {
+        self.broadcast_workspace_change_if_needed(prev);
+        Ok(())
+    }
+
+    pub fn broadcast_workspace_change_if_needed(&mut self, previous: u8) {
+        let current = self.wm.active_workspace().get();
+        if previous != current {
             let output_name = self.primary_enabled_output().map(|o| o.name());
             self.ipc.broadcast_event(&Event::WorkspaceChanged {
-                workspace: now,
-                previous: Some(prev),
+                workspace: current,
+                previous: Some(previous),
                 output: output_name,
             });
         }
-        Ok(())
     }
 
     pub fn output_for_window(&self, id: WindowId) -> Option<smithay::output::Output> {

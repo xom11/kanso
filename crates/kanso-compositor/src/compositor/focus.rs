@@ -505,7 +505,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
     pub fn output_by_name(&self, name: &str) -> Option<Output> {
         self.outputs
             .iter()
-            .find(|o| o.output.name() == name)
+            .find(|o| o.enabled && o.output.name() == name)
             .map(|o| o.output.clone())
     }
 

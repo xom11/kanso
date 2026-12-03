@@ -4,7 +4,6 @@ use std::time::Duration;
 
 use kanso_core::{StackingManager, WindowId};
 use smithay::backend::allocator::Fourcc;
-use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
 use smithay::backend::renderer::utils::draw_render_elements;
 use smithay::backend::renderer::{
     Bind, ExportMem, Frame, ImportAll, ImportMem, Offscreen, Renderer, Texture, TextureMapping,
@@ -29,7 +28,10 @@ use wayland_protocols_wlr::screencopy::v1::server::{
     zwlr_screencopy_manager_v1::{self, ZwlrScreencopyManagerV1},
 };
 
-use super::render::{collect_output_elements, collect_pointer_and_dnd_elements, LOCK_CLEAR_COLOR};
+use super::render::{
+    collect_output_elements, collect_pointer_and_dnd_elements_with_cache, CursorCache,
+    LOCK_CLEAR_COLOR,
+};
 use super::state::{DndIcon, ManagedOutput, ManagedWindow};
 use super::util::lock_or_recover;
 
@@ -85,6 +87,7 @@ pub struct CaptureGeometry {
 pub struct PendingScreencopy {
     pub frame: ZwlrScreencopyFrameV1,
     pub buffer: WlBuffer,
+    pub client_id: ClientId,
     pub output: Output,
     pub overlay_cursor: bool,
     pub copy_with_damage: bool,
@@ -97,6 +100,8 @@ pub struct PendingScreencopy {
 pub struct ScreencopyManagerState {
     global: GlobalId,
     pending: Vec<PendingScreencopy>,
+    damage_epoch: HashMap<String, u64>,
+    client_last_epoch: HashMap<(ClientId, String), u64>,
 }
 
 impl ScreencopyManagerState {
@@ -112,6 +117,8 @@ impl ScreencopyManagerState {
         Self {
             global,
             pending: Vec::new(),
+            damage_epoch: HashMap::new(),
+            client_last_epoch: HashMap::new(),
         }
     }
 
@@ -148,6 +155,87 @@ impl ScreencopyManagerState {
                 remaining.push(req);
             }
         }
+        self.pending = remaining;
+        matched
+    }
+
+    /// Record that `output` presented/composited new damage so waiting `copy_with_damage`
+    /// requests can be fulfilled.
+    pub fn mark_output_damaged(&mut self, output: &Output) {
+        let entry = self.damage_epoch.entry(output.name()).or_insert(1);
+        *entry = entry.saturating_add(1).max(2);
+    }
+
+    fn is_req_ready(&self, req: &PendingScreencopy) -> bool {
+        if !req.frame.is_alive() {
+            return false;
+        }
+        if !req.copy_with_damage {
+            return true;
+        }
+        let out_name = req.output.name();
+        let current_epoch = self.damage_epoch.get(&out_name).copied().unwrap_or(1);
+        let last_seen = self
+            .client_last_epoch
+            .get(&(req.client_id.clone(), out_name))
+            .copied()
+            .unwrap_or(0);
+        current_epoch > last_seen
+    }
+
+    /// Whether any queued screencopy frame is ready to be fulfilled now.
+    pub fn has_ready_pending(&self) -> bool {
+        self.pending.iter().any(|req| self.is_req_ready(req))
+    }
+
+    /// Whether any queued screencopy frame for `output` is ready to be fulfilled now.
+    pub fn has_ready_for_output(&self, output: &Output) -> bool {
+        self.pending
+            .iter()
+            .any(|req| &req.output == output && self.is_req_ready(req))
+    }
+
+    /// Return outputs that currently have at least one ready screencopy request.
+    pub fn ready_outputs(&self) -> Vec<Output> {
+        let mut outs = Vec::new();
+        for req in &self.pending {
+            if self.is_req_ready(req) && !outs.contains(&req.output) {
+                outs.push(req.output.clone());
+            }
+        }
+        outs
+    }
+
+    /// Drain ready screencopy requests for `output`, leaving undamaged `copy_with_damage`
+    /// requests waiting until [`Self::mark_output_damaged`] advances the output epoch.
+    pub fn take_ready_for_output(&mut self, output: &Output) -> Vec<PendingScreencopy> {
+        let out_name = output.name();
+        let current_epoch = self.damage_epoch.get(&out_name).copied().unwrap_or(1);
+        let mut matched = Vec::new();
+        let mut remaining = Vec::new();
+
+        for req in self.pending.drain(..) {
+            if &req.output != output {
+                remaining.push(req);
+                continue;
+            }
+            if !req.frame.is_alive() {
+                continue;
+            }
+            if !req.copy_with_damage {
+                matched.push(req);
+                continue;
+            }
+            let key = (req.client_id.clone(), out_name.clone());
+            let last_seen = self.client_last_epoch.get(&key).copied().unwrap_or(0);
+            if current_epoch > last_seen {
+                self.client_last_epoch.insert(key, current_epoch);
+                matched.push(req);
+            } else {
+                remaining.push(req);
+            }
+        }
+
         self.pending = remaining;
         matched
     }
@@ -410,6 +498,7 @@ fn handle_capture<D>(
 fn handle_copy<D>(
     udata: &ScreencopyFrameUserData,
     state: &mut D,
+    client_id: ClientId,
     resource: &ZwlrScreencopyFrameV1,
     buffer: WlBuffer,
     copy_with_damage: bool,
@@ -488,6 +577,7 @@ fn handle_copy<D>(
     state.screencopy_state().pending.push(PendingScreencopy {
         frame: resource.clone(),
         buffer,
+        client_id,
         output: output.clone(),
         overlay_cursor,
         copy_with_damage,
@@ -497,9 +587,9 @@ fn handle_copy<D>(
     state.screencopy_frame_queued(&output);
 }
 
-/// Composite `output` into an offscreen target and fulfill pending screencopy frames for it.
+/// Composite `output` into an offscreen target using [`CursorCache`] for themed HiDPI cursors.
 #[allow(clippy::too_many_arguments)]
-pub fn fulfill_screencopy_frames<R, Target>(
+pub fn fulfill_screencopy_frames_with_cache<R, Target>(
     renderer: &mut R,
     render_fourcc: Fourcc,
     output: &Output,
@@ -511,7 +601,9 @@ pub fn fulfill_screencopy_frames<R, Target>(
     windows: &HashMap<WindowId, ManagedWindow>,
     pointer_location: Point<f64, Logical>,
     cursor_status: &CursorImageStatus,
-    software_cursor: Option<&MemoryRenderBuffer>,
+    cursor_cache: &mut CursorCache,
+    cursor_theme: &str,
+    cursor_size: u32,
     dnd_icon: Option<&DndIcon>,
     now: Duration,
     frames: Vec<PendingScreencopy>,
@@ -561,7 +653,9 @@ pub fn fulfill_screencopy_frames<R, Target>(
             windows,
             pointer_location,
             cursor_status,
-            software_cursor,
+            cursor_cache,
+            cursor_theme,
+            cursor_size,
             dnd_icon,
             now,
             group,
@@ -583,7 +677,9 @@ fn fulfill_screencopy_group<R, Target>(
     windows: &HashMap<WindowId, ManagedWindow>,
     pointer_location: Point<f64, Logical>,
     cursor_status: &CursorImageStatus,
-    software_cursor: Option<&MemoryRenderBuffer>,
+    cursor_cache: &mut CursorCache,
+    cursor_theme: &str,
+    cursor_size: u32,
     dnd_icon: Option<&DndIcon>,
     now: Duration,
     group: Vec<PendingScreencopy>,
@@ -611,12 +707,16 @@ fn fulfill_screencopy_group<R, Target>(
     };
 
     let top = if include_cursor && !locked {
-        collect_pointer_and_dnd_elements(
+        let integer_scale = output.current_scale().integer_scale().max(1);
+        collect_pointer_and_dnd_elements_with_cache(
             out_geo,
             output_scale,
+            integer_scale,
             pointer_location,
             cursor_status,
-            software_cursor,
+            Some(cursor_cache),
+            cursor_theme,
+            cursor_size,
             dnd_icon,
             renderer,
         )
@@ -824,7 +924,7 @@ where
     fn request(
         &self,
         state: &mut D,
-        _client: &Client,
+        client: &Client,
         resource: &ZwlrScreencopyFrameV1,
         request: zwlr_screencopy_frame_v1::Request,
         _dh: &DisplayHandle,
@@ -832,10 +932,10 @@ where
     ) {
         match request {
             zwlr_screencopy_frame_v1::Request::Copy { buffer } => {
-                handle_copy(self, state, resource, buffer, false);
+                handle_copy(self, state, client.id(), resource, buffer, false);
             }
             zwlr_screencopy_frame_v1::Request::CopyWithDamage { buffer } => {
-                handle_copy(self, state, resource, buffer, true);
+                handle_copy(self, state, client.id(), resource, buffer, true);
             }
             zwlr_screencopy_frame_v1::Request::Destroy => {
                 *lock_or_recover(&self.state) = FrameLifecycle::Done;

@@ -8,7 +8,6 @@ use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::egl::EGLDevice;
 use smithay::backend::renderer::damage::{Error as OutputDamageTrackerError, OutputDamageTracker};
-use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
 use smithay::backend::renderer::{ImportDma, ImportEgl, ImportMemWl};
 use smithay::backend::winit::{self, WinitEvent, WinitGraphicsBackend};
@@ -31,10 +30,10 @@ use tracing::{error, info, warn};
 
 use super::BackendOps;
 use crate::compositor::render::{
-    collect_output_elements, collect_pointer_and_dnd_elements, load_fallback_cursor_buffer,
-    post_repaint_output, LOCK_CLEAR_COLOR,
+    collect_output_elements, collect_pointer_and_dnd_elements_with_cache, post_repaint_output,
+    CursorCache, LOCK_CLEAR_COLOR,
 };
-use crate::compositor::screencopy::fulfill_screencopy_frames;
+use crate::compositor::screencopy::fulfill_screencopy_frames_with_cache;
 use crate::compositor::state::{build_output_from_snapshot, KansoState, ManagedOutput};
 use crate::compositor::util::{convert_output_mode, convert_scale_rules};
 
@@ -42,7 +41,7 @@ pub struct WinitBackend {
     backend: WinitGraphicsBackend<GlesRenderer>,
     damage_tracker: OutputDamageTracker,
     dmabuf_state: (DmabufState, DmabufGlobal, Option<DmabufFeedback>),
-    cursor_buffer: MemoryRenderBuffer,
+    cursor_cache: CursorCache,
     full_redraw: u8,
     needs_redraw: bool,
 }
@@ -216,7 +215,7 @@ pub fn run(
 
     let shm_formats = winit_backend.renderer().shm_formats().collect::<Vec<_>>();
     let damage_tracker = OutputDamageTracker::from_output(&output);
-    let cursor_buffer = load_fallback_cursor_buffer(
+    let cursor_cache = CursorCache::new(
         &config.config.general.cursor_theme,
         config.config.general.cursor_size,
     );
@@ -224,7 +223,7 @@ pub fn run(
         backend: winit_backend,
         damage_tracker,
         dmabuf_state,
-        cursor_buffer,
+        cursor_cache,
         full_redraw: 2,
         needs_redraw: true,
     };
@@ -294,6 +293,7 @@ pub fn run(
                     map.arrange();
                 }
                 state.recompute_output_layout();
+                state.backend.needs_redraw = true;
             }
             WinitEvent::Input(evt) => {
                 state.process_input_event(evt);
@@ -309,13 +309,15 @@ pub fn run(
             break;
         }
 
-        render_winit_frame(&mut state);
+        if state.backend.needs_redraw {
+            render_winit_frame(&mut state);
+        }
 
         if let Err(err) = event_loop.dispatch(Some(Duration::from_millis(16)), &mut state) {
             warn!(error = %err, "calloop dispatch error");
             break;
         }
-        if state.screencopy_state.has_pending() {
+        if state.screencopy_state.has_ready_pending() {
             process_winit_screencopy(&mut state);
         }
         state.space.refresh();
@@ -373,6 +375,7 @@ fn render_winit_frame(state: &mut KansoState<WinitBackend>) {
     let windows = &state.windows;
     let cursor_status = &state.cursor_status;
     let dnd_icon = state.dnd_icon.as_ref();
+    let screencopy_state = &mut state.screencopy_state;
     let backend_wrap = &mut state.backend;
     let winit_gfx = &mut backend_wrap.backend;
     let damage_tracker = &mut backend_wrap.damage_tracker;
@@ -381,12 +384,16 @@ fn render_winit_frame(state: &mut KansoState<WinitBackend>) {
         let (elements, clear_color) = if !dpms_on {
             (Vec::new(), LOCK_CLEAR_COLOR)
         } else {
-            let top = collect_pointer_and_dnd_elements(
+            let integer_scale = output.current_scale().integer_scale().max(1);
+            let top = collect_pointer_and_dnd_elements_with_cache(
                 out_geo,
                 scale,
+                integer_scale,
                 pointer_loc,
                 cursor_status,
                 None,
+                "",
+                0,
                 dnd_icon,
                 renderer,
             );
@@ -406,6 +413,7 @@ fn render_winit_frame(state: &mut KansoState<WinitBackend>) {
     match render_res {
         Ok(res) => {
             if let Some(damage) = res.damage {
+                screencopy_state.mark_output_damaged(&output);
                 if let Err(err) = winit_gfx.submit(Some(damage)) {
                     warn!(error = %err, "winit submit error");
                 }
@@ -430,13 +438,13 @@ fn render_winit_frame(state: &mut KansoState<WinitBackend>) {
         }
     }
 
-    if state.running && state.screencopy_state.has_pending() {
+    if state.running && state.screencopy_state.has_ready_pending() {
         process_winit_screencopy(state);
     }
 }
 
 fn process_winit_screencopy(state: &mut KansoState<WinitBackend>) {
-    if !state.screencopy_state.has_pending() {
+    if !state.screencopy_state.has_ready_pending() {
         return;
     }
     if let CursorImageStatus::Surface(ref surf) = state.cursor_status {
@@ -449,8 +457,8 @@ fn process_winit_screencopy(state: &mut KansoState<WinitBackend>) {
     let pointer_loc = state.pointer.current_location();
     let now: Duration = state.clock.now().into();
 
-    for output in state.screencopy_state.pending_outputs() {
-        let frames = state.screencopy_state.take_pending_for_output(&output);
+    for output in state.screencopy_state.ready_outputs() {
+        let frames = state.screencopy_state.take_ready_for_output(&output);
         if frames.is_empty() {
             continue;
         }
@@ -465,10 +473,13 @@ fn process_winit_screencopy(state: &mut KansoState<WinitBackend>) {
         let windows = &state.windows;
         let cursor_status = &state.cursor_status;
         let dnd_icon = state.dnd_icon.as_ref();
-        let cursor_buffer = &state.backend.cursor_buffer;
-        let renderer = state.backend.backend.renderer();
+        let cursor_theme = &state.config.config.general.cursor_theme;
+        let cursor_size = state.config.config.general.cursor_size;
+        let backend_wrap = &mut state.backend;
+        let renderer = backend_wrap.backend.renderer();
+        let cursor_cache = &mut backend_wrap.cursor_cache;
 
-        fulfill_screencopy_frames::<GlesRenderer, GlesTexture>(
+        fulfill_screencopy_frames_with_cache::<GlesRenderer, GlesTexture>(
             renderer,
             Fourcc::Abgr8888,
             &output,
@@ -480,7 +491,9 @@ fn process_winit_screencopy(state: &mut KansoState<WinitBackend>) {
             windows,
             pointer_loc,
             cursor_status,
-            Some(cursor_buffer),
+            cursor_cache,
+            cursor_theme,
+            cursor_size,
             dnd_icon,
             now,
             frames,

@@ -5,7 +5,6 @@ use anyhow::{anyhow, Result};
 use kanso_config::{InputConfig, ValidatedConfig};
 use kanso_core::{ConnectorSnapshot, OutputLayoutDecision, OutputPolicyEngine, ScaleRule};
 use smithay::backend::allocator::Fourcc;
-use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
 use smithay::backend::renderer::pixman::PixmanRenderer;
 use smithay::backend::renderer::ImportMemWl;
 use smithay::desktop::{Space, Window};
@@ -22,15 +21,15 @@ use smithay::utils::{IsAlive, Transform};
 use tracing::{info, warn};
 
 use super::BackendOps;
-use crate::compositor::render::load_fallback_cursor_buffer;
-use crate::compositor::screencopy::fulfill_screencopy_frames;
+use crate::compositor::render::CursorCache;
+use crate::compositor::screencopy::fulfill_screencopy_frames_with_cache;
 use crate::compositor::state::{build_output_from_snapshot, KansoState, ManagedOutput};
 use crate::compositor::util::{convert_output_mode, convert_scale_rules};
 
 /// Virtual headless backend (`HEADLESS-1`, 1920x1080, atomic scale via `OutputPolicyEngine`).
 pub struct HeadlessBackend {
     pub renderer: PixmanRenderer,
-    pub cursor_buffer: MemoryRenderBuffer,
+    pub cursor_cache: CursorCache,
 }
 
 impl BackendOps for HeadlessBackend {
@@ -125,7 +124,7 @@ pub fn run(
     let renderer = PixmanRenderer::new()
         .map_err(|err| anyhow!("failed initializing PixmanRenderer: {err}"))?;
     let shm_formats: Vec<_> = renderer.shm_formats().collect();
-    let cursor_buffer = load_fallback_cursor_buffer(
+    let cursor_cache = CursorCache::new(
         &config.config.general.cursor_theme,
         config.config.general.cursor_size,
     );
@@ -135,7 +134,7 @@ pub fn run(
         event_loop.handle(),
         HeadlessBackend {
             renderer,
-            cursor_buffer,
+            cursor_cache,
         },
         config,
         config_path,
@@ -203,7 +202,9 @@ pub fn run(
             warn!(error = %err, "calloop dispatch error");
             break;
         }
-        process_headless_screencopy(&mut state);
+        if state.screencopy_state.has_ready_pending() {
+            process_headless_screencopy(&mut state);
+        }
         state.space.refresh();
         state.popups.cleanup();
         if let Err(err) = display_handle.flush_clients() {
@@ -217,7 +218,7 @@ pub fn run(
 }
 
 fn process_headless_screencopy(state: &mut KansoState<HeadlessBackend>) {
-    if !state.screencopy_state.has_pending() {
+    if !state.screencopy_state.has_ready_pending() {
         return;
     }
     if let CursorImageStatus::Surface(ref surf) = state.cursor_status {
@@ -230,8 +231,8 @@ fn process_headless_screencopy(state: &mut KansoState<HeadlessBackend>) {
     let pointer_loc = state.pointer.current_location();
     let now: Duration = state.clock.now().into();
 
-    for output in state.screencopy_state.pending_outputs() {
-        let frames = state.screencopy_state.take_pending_for_output(&output);
+    for output in state.screencopy_state.ready_outputs() {
+        let frames = state.screencopy_state.take_ready_for_output(&output);
         if frames.is_empty() {
             continue;
         }
@@ -239,7 +240,7 @@ fn process_headless_screencopy(state: &mut KansoState<HeadlessBackend>) {
             .outputs
             .iter()
             .any(|mo| mo.output == output && mo.enabled && mo.dpms_on);
-        fulfill_screencopy_frames::<PixmanRenderer, pixman::Image<'static, 'static>>(
+        fulfill_screencopy_frames_with_cache::<PixmanRenderer, pixman::Image<'static, 'static>>(
             &mut state.backend.renderer,
             Fourcc::Argb8888,
             &output,
@@ -251,7 +252,9 @@ fn process_headless_screencopy(state: &mut KansoState<HeadlessBackend>) {
             &state.windows,
             pointer_loc,
             &state.cursor_status,
-            Some(&state.backend.cursor_buffer),
+            &mut state.backend.cursor_cache,
+            &state.config.config.general.cursor_theme,
+            state.config.config.general.cursor_size,
             state.dnd_icon.as_ref(),
             now,
             frames,

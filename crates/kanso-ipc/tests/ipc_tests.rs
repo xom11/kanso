@@ -15,6 +15,7 @@ use kanso_ipc::{
 fn request_response_event_json_round_trip() {
     let requests = vec![
         Request::GetVersion,
+        Request::GetStatus,
         Request::GetOutputs,
         Request::GetWindows,
         Request::GetWorkspaces,
@@ -27,7 +28,10 @@ fn request_response_event_json_round_trip() {
         },
         Request::ToggleMaximize,
         Request::ToggleFullscreen,
+        Request::UnminimizeLast,
         Request::MruPingPong,
+        Request::NextWindow,
+        Request::PreviousWindow,
         Request::GoToWorkspace { workspace: 2 },
         Request::SendToWorkspace {
             workspace: 3,
@@ -41,6 +45,16 @@ fn request_response_event_json_round_trip() {
         Request::SetCaffeine {
             enabled: Some(true),
         },
+        Request::Lock { skip_fade: false },
+        Request::Lock { skip_fade: true },
+        Request::LaunchApp {
+            candidates: vec!["Brave".to_string(), "Brave Browser".to_string()],
+            launch_mode: None,
+        },
+        Request::LaunchApp {
+            candidates: vec!["Foot".to_string()],
+            launch_mode: Some("confirm".to_string()),
+        },
         Request::ReloadConfig,
         Request::Quit,
         Request::Subscribe,
@@ -53,16 +67,41 @@ fn request_response_event_json_round_trip() {
         assert_eq!(decoded, req);
     }
 
-    // Verify exact `"cmd"` wire tag and unknown field rejection on both unit & struct Request variants.
+    // Verify exact `"cmd"` wire tag, defaults, and unknown field rejection on both unit & struct Request variants.
     let raw_cmd = r#"{"cmd":"go_to_workspace","workspace":2}"#;
     assert_eq!(
         decode_line::<Request>(raw_cmd).unwrap(),
         Request::GoToWorkspace { workspace: 2 }
     );
-    let unknown_unit_field = r#"{"cmd":"get_version","bogus":123}"#;
-    assert!(decode_line::<Request>(unknown_unit_field).is_err());
+    assert_eq!(
+        decode_line::<Request>(r#"{"cmd":"lock"}"#).unwrap(),
+        Request::Lock { skip_fade: false }
+    );
+    for bad_unit in [
+        r#"{"cmd":"get_version","bogus":123}"#,
+        r#"{"cmd":"get_status","bogus":123}"#,
+        r#"{"cmd":"unminimize_last","bogus":123}"#,
+        r#"{"cmd":"next_window","bogus":123}"#,
+        r#"{"cmd":"previous_window","bogus":123}"#,
+    ] {
+        assert!(
+            decode_line::<Request>(bad_unit).is_err(),
+            "expected error for {bad_unit}"
+        );
+    }
     let unknown_struct_field = r#"{"cmd":"go_to_workspace","workspace":2,"bogus":123}"#;
     assert!(decode_line::<Request>(unknown_struct_field).is_err());
+    assert!(decode_line::<Request>(r#"{"cmd":"lock","skip_fade":true,"bogus":1}"#).is_err());
+    assert_eq!(
+        decode_line::<Request>(r#"{"cmd":"launch_app","candidates":["Foot"]}"#).unwrap(),
+        Request::LaunchApp {
+            candidates: vec!["Foot".to_string()],
+            launch_mode: None,
+        }
+    );
+    assert!(
+        decode_line::<Request>(r#"{"cmd":"launch_app","candidates":["Foot"],"bogus":1}"#).is_err()
+    );
 
     let output = OutputInfo {
         name: "eDP-1".to_string(),
@@ -108,6 +147,12 @@ fn request_response_event_json_round_trip() {
             protocol_version: PROTOCOL_VERSION,
             kanso_version: "0.1.0".to_string(),
         },
+        Response::Status {
+            locked: false,
+            dpms_on: true,
+            caffeine: true,
+            output_mode: "extend".to_string(),
+        },
         Response::Outputs {
             outputs: vec![output.clone()],
         },
@@ -146,12 +191,21 @@ fn request_response_event_json_round_trip() {
         Event::OutputChanged {
             outputs: vec![output],
         },
+        Event::OutputHotplugged {
+            name: "DP-1".to_string(),
+            is_internal: false,
+            connected: true,
+        },
         Event::LockStateChanged { locked: true },
         Event::ConfigReloaded {
             ok: false,
             error: Some("bad syntax".to_string()),
         },
         Event::CaffeineChanged { enabled: true },
+        Event::LaunchConfirmPending {
+            app: "Brave".to_string(),
+            timeout_ms: 2000,
+        },
     ];
     for ev in events {
         let line = encode_line(&ev).unwrap();
@@ -397,6 +451,8 @@ fn cli_msg_args_parse_all_subcommands_and_flags() {
     let cases: &[(&[&str], Request)] = &[
         (&["msg", "get-version"], Request::GetVersion),
         (&["msg", "version"], Request::GetVersion),
+        (&["msg", "get-status"], Request::GetStatus),
+        (&["msg", "status"], Request::GetStatus),
         (&["msg", "outputs"], Request::GetOutputs),
         (&["msg", "workspaces"], Request::GetWorkspaces),
         (&["msg", "focused"], Request::GetFocusedWindow),
@@ -417,7 +473,10 @@ fn cli_msg_args_parse_all_subcommands_and_flags() {
         ),
         (&["msg", "toggle-maximize"], Request::ToggleMaximize),
         (&["msg", "toggle-fullscreen"], Request::ToggleFullscreen),
+        (&["msg", "unminimize-last"], Request::UnminimizeLast),
         (&["msg", "mru-ping-pong"], Request::MruPingPong),
+        (&["msg", "next-window"], Request::NextWindow),
+        (&["msg", "previous-window"], Request::PreviousWindow),
         (
             &["msg", "go-to-workspace", "4"],
             Request::GoToWorkspace { workspace: 4 },
@@ -446,6 +505,36 @@ fn cli_msg_args_parse_all_subcommands_and_flags() {
                 enabled: Some(true),
             },
         ),
+        (&["msg", "lock"], Request::Lock { skip_fade: false }),
+        (&["msg", "lock", "--now"], Request::Lock { skip_fade: true }),
+        (
+            &["msg", "launch-app", "Brave || Brave Browser"],
+            Request::LaunchApp {
+                candidates: vec!["Brave".to_string(), "Brave Browser".to_string()],
+                launch_mode: None,
+            },
+        ),
+        (
+            &["msg", "launch-app", "  Brave ||  || Chrome ", "--confirm"],
+            Request::LaunchApp {
+                candidates: vec!["Brave".to_string(), "Chrome".to_string()],
+                launch_mode: Some("confirm".to_string()),
+            },
+        ),
+        (
+            &["msg", "launch-app", "Foot", "--always"],
+            Request::LaunchApp {
+                candidates: vec!["Foot".to_string()],
+                launch_mode: Some("always".to_string()),
+            },
+        ),
+        (
+            &["msg", "launch-app", "Firefox", "--never"],
+            Request::LaunchApp {
+                candidates: vec!["Firefox".to_string()],
+                launch_mode: Some("never".to_string()),
+            },
+        ),
         (&["msg", "reload"], Request::ReloadConfig),
         (&["msg", "quit"], Request::Quit),
         (&["msg", "subscribe"], Request::Subscribe),
@@ -459,6 +548,12 @@ fn cli_msg_args_parse_all_subcommands_and_flags() {
 
     assert!(MsgArgs::try_parse_from(["msg", "snap-window", "diagonal"]).is_err());
     assert!(MsgArgs::try_parse_from(["msg", "set-output-mode", "mirror"]).is_err());
+    assert!(
+        MsgArgs::try_parse_from(["msg", "launch-app", "Brave", "--always", "--never"]).is_err()
+    );
+    assert!(
+        MsgArgs::try_parse_from(["msg", "launch-app", "Brave", "--confirm", "--always"]).is_err()
+    );
 
     let args_with_sock =
         MsgArgs::try_parse_from(["msg", "--socket", "/tmp/c.sock", "get-version"]).unwrap();
@@ -479,4 +574,18 @@ fn cli_msg_args_parse_all_subcommands_and_flags() {
     assert!(format_response(&ver_resp, true)
         .unwrap()
         .contains("\"protocol_version\": 1"));
+
+    let status_resp = Response::Status {
+        locked: true,
+        dpms_on: false,
+        caffeine: true,
+        output_mode: "external".to_string(),
+    };
+    assert_eq!(
+        format_response(&status_resp, false).unwrap(),
+        "locked=true dpms_on=false caffeine=true output_mode=external"
+    );
+    assert!(format_response(&status_resp, true)
+        .unwrap()
+        .contains("\"output_mode\": \"external\""));
 }

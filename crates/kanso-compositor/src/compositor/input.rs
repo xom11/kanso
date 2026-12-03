@@ -7,6 +7,7 @@ use smithay::backend::input::{
     InputEvent, InputTime, KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
     PointerMotionEvent, Switch, SwitchState, SwitchToggleEvent, TouchEvent,
 };
+use smithay::desktop::{layer_map_for_output, WindowSurfaceType};
 use smithay::input::keyboard::{
     keysyms, FilterResult, Keycode, KeymapFile, KeysymHandle, ModifiersState,
 };
@@ -18,7 +19,10 @@ use smithay::input::pointer::{
 };
 use smithay::input::touch::{DownEvent, MotionEvent as TouchMotion, UpEvent};
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::reexports::wayland_server::Resource;
 use smithay::utils::{Logical, Point, Serial, Size, SERIAL_COUNTER};
+use smithay::wayland::compositor::get_parent;
 use smithay::wayland::input_method::InputMethodSeat;
 use smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitorSeat;
 use smithay::wayland::pointer_constraints::{with_pointer_constraint, PointerConstraint};
@@ -151,6 +155,10 @@ impl<B: BackendOps + 'static> KansoState<B> {
             }
         }
 
+        if self.power.is_locked() || self.session_lock_active() {
+            return FilterResult::Forward;
+        }
+
         let inhibited = self.shortcuts_inhibited();
         let mut tracker = std::mem::take(&mut self.keybind_tracker);
         let decision = tracker.evaluate(self, keycode, key_state, mods, handle, inhibited);
@@ -259,12 +267,30 @@ impl<B: BackendOps + 'static> KansoState<B> {
                                             win_id, &pointer, start_data, serial,
                                         );
                                     } else {
+                                        let edge = self
+                                            .wm
+                                            .window(win_id)
+                                            .map(|w| {
+                                                let cx = w.rect.x + w.rect.width * 0.5;
+                                                let cy = w.rect.y + w.rect.height * 0.5;
+                                                match (pos.x < cx, pos.y < cy) {
+                                                    (true, true) => {
+                                                        xdg_toplevel::ResizeEdge::TopLeft
+                                                    }
+                                                    (false, true) => {
+                                                        xdg_toplevel::ResizeEdge::TopRight
+                                                    }
+                                                    (true, false) => {
+                                                        xdg_toplevel::ResizeEdge::BottomLeft
+                                                    }
+                                                    (false, false) => {
+                                                        xdg_toplevel::ResizeEdge::BottomRight
+                                                    }
+                                                }
+                                            })
+                                            .unwrap_or(xdg_toplevel::ResizeEdge::BottomRight);
                                         self.start_pointer_resize_grab(
-                                            win_id,
-                                            xdg_toplevel::ResizeEdge::BottomRight,
-                                            &pointer,
-                                            start_data,
-                                            serial,
+                                            win_id, edge, &pointer, start_data, serial,
                                         );
                                     }
                                     return;
@@ -541,10 +567,12 @@ impl<B: BackendOps + 'static> KansoState<B> {
 
         if let Some(current_focus) = pointer.current_focus() {
             if let Some(wl_surf) = current_focus.wl_surface() {
+                let surface_bounds = self.focused_surface_rect(&wl_surf);
                 let focus_origin = self
                     .surface_under(pointer.current_location())
                     .filter(|h| h.target.wl_surface().as_deref() == Some(&*wl_surf))
                     .map(|h| h.surface_loc)
+                    .or_else(|| surface_bounds.map(|r| Point::from((r.x, r.y))))
                     .unwrap_or_default();
                 with_pointer_constraint(&wl_surf, &pointer, |constraint| {
                     let Some(c) = constraint else {
@@ -563,6 +591,13 @@ impl<B: BackendOps + 'static> KansoState<B> {
                                 if !region.contains(rel.to_i32_floor()) {
                                     confined_location = pointer.current_location();
                                 }
+                            } else if let Some(bounds) = surface_bounds {
+                                let max_x = (bounds.x + bounds.width - 1.0).max(bounds.x);
+                                let max_y = (bounds.y + bounds.height - 1.0).max(bounds.y);
+                                confined_location = Point::from((
+                                    next_pos.x.clamp(bounds.x, max_x),
+                                    next_pos.y.clamp(bounds.y, max_y),
+                                ));
                             }
                         }
                     }
@@ -600,6 +635,43 @@ impl<B: BackendOps + 'static> KansoState<B> {
         );
         pointer.frame(self);
         self.backend.request_redraw();
+    }
+
+    fn focused_surface_rect(&self, wl_surf: &WlSurface) -> Option<LogicalRect> {
+        let mut root = wl_surf.clone();
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+        if let Some(win_id) = self.surface_to_window.get(&root.id()).copied() {
+            if let Some(w) = self.wm.window(win_id) {
+                return Some(w.rect);
+            }
+        }
+        for mo in &self.outputs {
+            if !mo.enabled {
+                continue;
+            }
+            let out_loc = self
+                .space
+                .output_geometry(&mo.output)
+                .map(|g| g.loc)
+                .unwrap_or_else(|| mo.output.current_location());
+            let map = layer_map_for_output(&mo.output);
+            if let Some(layer) = map.layer_for_surface(
+                wl_surf,
+                WindowSurfaceType::TOPLEVEL | WindowSurfaceType::SUBSURFACE,
+            ) {
+                if let Some(geo) = map.layer_geometry(layer) {
+                    return Some(LogicalRect::new(
+                        (out_loc.x + geo.loc.x) as f64,
+                        (out_loc.y + geo.loc.y) as f64,
+                        geo.size.w.max(1) as f64,
+                        geo.size.h.max(1) as f64,
+                    ));
+                }
+            }
+        }
+        None
     }
 
     fn update_focus_at(&mut self, pos: Point<f64, Logical>, serial: Serial) {
