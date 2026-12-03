@@ -1,0 +1,218 @@
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, MutexGuard};
+
+use kanso_config::{
+    DecorationMode as CfgDecorationMode, EdgeConfig, OutputModeConfig, ScaleRuleConfig,
+    WindowRuleConfig,
+};
+use kanso_core::{DecorationMode, Edge, OutputMode, ScaleRule, WindowRuleSpec, WorkspaceId};
+use tracing::warn;
+
+/// Acquire a mutex guard cleanly without panicking if a previous holder panicked.
+pub fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// Environment variables propagated to child applications spawned by Kanso.
+#[derive(Debug, Clone, Default)]
+pub struct SpawnEnv {
+    pub wayland_display: Option<String>,
+    pub kanso_socket: Option<String>,
+    pub x11_display: Option<String>,
+}
+
+impl SpawnEnv {
+    /// Spawn a child command with Wayland/Kanso session environment variables.
+    pub fn apply(&self, cmd: &mut Command) {
+        if let Some(ref wd) = self.wayland_display {
+            cmd.env("WAYLAND_DISPLAY", wd);
+        }
+        if let Some(ref sock) = self.kanso_socket {
+            cmd.env("KANSO_SOCKET", sock);
+        }
+        if let Some(ref disp) = self.x11_display {
+            cmd.env("DISPLAY", disp);
+        }
+        cmd.env("XDG_CURRENT_DESKTOP", "kanso");
+        cmd.env("XDG_SESSION_TYPE", "wayland");
+    }
+}
+
+/// Spawn an argv slice in the background with detached stdio.
+pub fn spawn_command(argv: &[String], env: &SpawnEnv) {
+    let Some((prog, args)) = argv.split_first() else {
+        warn!("ignoring empty exec command");
+        return;
+    };
+    let expanded = kanso_config::expand_tilde(prog);
+    let program = if prog.starts_with("~/") || prog == "~" {
+        expanded.as_os_str().to_os_string()
+    } else {
+        std::ffi::OsString::from(prog)
+    };
+
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    env.apply(&mut cmd);
+
+    if let Err(err) = cmd.spawn() {
+        warn!(program = %prog, error = %err, "failed to spawn command");
+    }
+}
+
+/// Spawn a shell command via `sh -lc` in the background with detached stdio.
+pub fn spawn_shell(command: &str, env: &SpawnEnv) {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+
+    let mut cmd = Command::new("sh");
+    cmd.arg("-lc")
+        .arg(trimmed)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    env.apply(&mut cmd);
+
+    if let Err(err) = cmd.spawn() {
+        warn!(command = %trimmed, error = %err, "failed to spawn shell command");
+    }
+}
+
+/// Expand `~` if present and return a [`PathBuf`].
+pub fn expand_path(raw: &str) -> PathBuf {
+    kanso_config::expand_tilde(raw)
+}
+
+/// Convert config [`EdgeConfig`] to core [`Edge`].
+pub fn convert_edge(edge: EdgeConfig) -> Edge {
+    match edge {
+        EdgeConfig::Left => Edge::Left,
+        EdgeConfig::Right => Edge::Right,
+        EdgeConfig::Up => Edge::Up,
+        EdgeConfig::Down => Edge::Down,
+    }
+}
+
+/// Parse an IPC edge string (`left` | `right` | `up` | `down`).
+pub fn parse_edge_str(edge: &str) -> Option<Edge> {
+    match edge.trim().to_ascii_lowercase().as_str() {
+        "left" => Some(Edge::Left),
+        "right" => Some(Edge::Right),
+        "up" => Some(Edge::Up),
+        "down" => Some(Edge::Down),
+        _ => None,
+    }
+}
+
+/// Convert config [`OutputModeConfig`] to core [`OutputMode`].
+pub fn convert_output_mode(mode: OutputModeConfig) -> OutputMode {
+    match mode {
+        OutputModeConfig::Extend => OutputMode::Extend,
+        OutputModeConfig::External => OutputMode::ExternalOnly,
+        OutputModeConfig::Internal => OutputMode::InternalOnly,
+    }
+}
+
+/// Parse an IPC output mode string (`extend` | `external` | `internal`).
+pub fn parse_output_mode_str(mode: &str) -> Option<OutputMode> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "extend" => Some(OutputMode::Extend),
+        "external" | "external_only" => Some(OutputMode::ExternalOnly),
+        "internal" | "internal_only" => Some(OutputMode::InternalOnly),
+        _ => None,
+    }
+}
+
+/// Format core [`OutputMode`] for logging.
+pub fn output_mode_name(mode: OutputMode) -> &'static str {
+    match mode {
+        OutputMode::Extend => "extend",
+        OutputMode::ExternalOnly => "external",
+        OutputMode::InternalOnly => "internal",
+    }
+}
+
+/// Convert config [`DecorationMode`] to core [`DecorationMode`].
+pub fn convert_decoration_mode(mode: CfgDecorationMode) -> DecorationMode {
+    match mode {
+        CfgDecorationMode::Client => DecorationMode::Client,
+        CfgDecorationMode::Server => DecorationMode::Server,
+    }
+}
+
+/// Convert config [`MruScope`] to core [`kanso_core::MruScope`].
+pub fn convert_mru_scope(scope: kanso_config::MruScope) -> kanso_core::MruScope {
+    match scope {
+        kanso_config::MruScope::Global => kanso_core::MruScope::Global,
+        kanso_config::MruScope::Workspace => kanso_core::MruScope::ActiveWorkspace,
+    }
+}
+
+/// Convert config scale rules to core [`ScaleRule`] list.
+pub fn convert_scale_rules(rules: &[ScaleRuleConfig]) -> Vec<ScaleRule> {
+    rules
+        .iter()
+        .map(|r| ScaleRule {
+            min_width: r.min_width,
+            scale: r.scale,
+        })
+        .collect()
+}
+
+/// Convert config window rules into core [`WindowRuleSpec`] values.
+pub fn convert_window_rules(rules: &[WindowRuleConfig]) -> Vec<WindowRuleSpec> {
+    rules
+        .iter()
+        .map(|rule| WindowRuleSpec {
+            app_id_regex: rule.app_id.clone(),
+            title_regex: rule.title.clone(),
+            workspace: rule.workspace.and_then(WorkspaceId::new),
+            always_on_top: rule.always_on_top,
+            decoration: rule.decoration.map(convert_decoration_mode),
+            inhibit_idle: rule.inhibit_idle,
+            initial_rect: None,
+        })
+        .collect()
+}
+
+/// Check if an executable exists in `PATH` or at an explicit path.
+pub fn executable_exists(program: &str) -> bool {
+    let trimmed = program.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let p = Path::new(trimmed);
+    if p.components().count() > 1 || trimmed.starts_with("~/") {
+        let resolved = expand_path(trimmed);
+        return is_executable_file(&resolved);
+    }
+
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(trimmed);
+        if is_executable_file(&candidate) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    match std::fs::metadata(path) {
+        Ok(meta) => meta.is_file() && (meta.permissions().mode() & 0o111 != 0),
+        Err(_) => false,
+    }
+}

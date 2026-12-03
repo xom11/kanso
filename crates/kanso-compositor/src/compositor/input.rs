@@ -1,0 +1,1180 @@
+use input::{AccelProfile, Device as LibinputDevice, ScrollMethod as LibinputScrollMethod};
+use kanso_config::{ActionConfig, InputConfig, ScrollMethod};
+use kanso_core::{LogicalRect, OutputId, WindowId};
+use smithay::backend::input::{
+    AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event as _, GestureBeginEvent as _,
+    GestureEndEvent as _, GesturePinchUpdateEvent as _, GestureSwipeUpdateEvent as _, InputBackend,
+    InputEvent, InputTime, KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
+    PointerMotionEvent, Switch, SwitchState, SwitchToggleEvent, TouchEvent,
+};
+use smithay::input::keyboard::{
+    keysyms, FilterResult, Keycode, KeymapFile, KeysymHandle, ModifiersState,
+};
+use smithay::input::pointer::{
+    AxisFrame, ButtonEvent, Focus, GestureHoldBeginEvent, GestureHoldEndEvent,
+    GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent, GestureSwipeBeginEvent,
+    GestureSwipeEndEvent, GestureSwipeUpdateEvent, GrabStartData as PointerGrabStartData,
+    MotionEvent, PointerGrab, PointerInnerHandle, RelativeMotionEvent,
+};
+use smithay::input::touch::{DownEvent, MotionEvent as TouchMotion, UpEvent};
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
+use smithay::utils::{Logical, Point, Serial, Size, SERIAL_COUNTER};
+use smithay::wayland::input_method::InputMethodSeat;
+use smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitorSeat;
+use smithay::wayland::pointer_constraints::{with_pointer_constraint, PointerConstraint};
+use smithay::wayland::seat::WaylandFocus;
+use smithay::wayland::virtual_keyboard::{
+    VirtualKeyboardBackend, VirtualKeyboardHandler, VirtualKeyboardSpecialEvent,
+};
+use tracing::warn;
+
+use super::backend::BackendOps;
+use super::focus::FocusTarget;
+use super::keybinds::KeyFilterDecision;
+use super::state::KansoState;
+
+const BTN_LEFT: u32 = 0x110;
+const BTN_RIGHT: u32 = 0x111;
+
+/// Tracks which device currently owns the seat's active XKB keymap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KeymapOwner {
+    #[default]
+    Physical,
+    Virtual(ObjectIdKey),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ObjectIdKey(u32);
+
+/// Apply `[input]` libinput device parameters (touchpad + pointer) cleanly.
+pub fn apply_libinput_config(device: &mut LibinputDevice, cfg: &InputConfig) {
+    if !device.has_capability(input::DeviceCapability::Pointer) {
+        return;
+    }
+
+    let is_touchpad = device.config_tap_finger_count() > 0;
+    if is_touchpad {
+        let _ = device.config_tap_set_enabled(cfg.touchpad.tap);
+        let _ = device.config_dwt_set_enabled(cfg.touchpad.disable_while_typing);
+        let _ = device.config_middle_emulation_set_enabled(cfg.touchpad.middle_emulation);
+        let _ = device.config_scroll_set_natural_scroll_enabled(cfg.touchpad.natural_scroll);
+        let scroll_method = match cfg.touchpad.scroll_method {
+            ScrollMethod::TwoFinger => LibinputScrollMethod::TwoFinger,
+            ScrollMethod::Edge => LibinputScrollMethod::Edge,
+            ScrollMethod::None => LibinputScrollMethod::NoScroll,
+        };
+        let _ = device.config_scroll_set_method(scroll_method);
+        if device.config_accel_is_available() {
+            let _ = device.config_accel_set_profile(AccelProfile::Adaptive);
+            let _ = device.config_accel_set_speed(cfg.touchpad.accel_speed);
+        }
+    } else if device.config_accel_is_available() {
+        let _ = device.config_accel_set_speed(cfg.pointer.accel_speed);
+    }
+}
+
+impl<B: BackendOps + 'static> KansoState<B> {
+    /// Ensure the seat keyboard currently has the configured physical keymap active.
+    pub fn ensure_physical_keymap_active(&mut self) {
+        if self.active_keymap_owner == KeymapOwner::Physical {
+            return;
+        }
+        let Some(physical_km) = self.physical_keymap.clone() else {
+            self.active_keymap_owner = KeymapOwner::Physical;
+            return;
+        };
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        if keyboard.keymap_file().id() != physical_km.id() {
+            if let Err(err) = keyboard.set_keymap_from_keymap_file(self, physical_km) {
+                warn!(?err, "failed restoring physical seat keymap");
+                return;
+            }
+        }
+        self.active_keymap_owner = KeymapOwner::Physical;
+    }
+
+    /// Activate a client-provided virtual keyboard keymap (or physical seat keymap for `no_keymap`).
+    fn activate_virtual_keymap(&mut self, owner: KeymapOwner, keymap: Option<KeymapFile>) {
+        match keymap {
+            Some(km) => {
+                let Some(keyboard) = self.seat.get_keyboard() else {
+                    return;
+                };
+                if keyboard.keymap_file().id() != km.id() {
+                    if let Err(err) = keyboard.set_keymap_from_keymap_file(self, km) {
+                        warn!(?err, "failed activating virtual keyboard keymap");
+                        return;
+                    }
+                }
+                self.active_keymap_owner = owner;
+            }
+            None => {
+                self.ensure_physical_keymap_active();
+            }
+        }
+    }
+
+    /// Check whether keyboard shortcuts are currently inhibited on the focused surface.
+    fn shortcuts_inhibited(&self) -> bool {
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return false;
+        };
+        let Some(focus) = keyboard.current_focus() else {
+            return false;
+        };
+        let Some(surface) = focus.wl_surface() else {
+            return false;
+        };
+        self.seat
+            .keyboard_shortcuts_inhibitor_for_surface(&surface)
+            .is_some_and(|inhibitor| inhibitor.is_active())
+    }
+
+    fn handle_key_filter(
+        &mut self,
+        keycode: Keycode,
+        key_state: KeyState,
+        mods: &ModifiersState,
+        handle: &KeysymHandle<'_>,
+        is_physical: bool,
+    ) -> FilterResult<Vec<ActionConfig>> {
+        if is_physical && key_state == KeyState::Pressed {
+            let sym = handle.modified_sym();
+            let raw_sym = sym.raw();
+            if (keysyms::KEY_XF86Switch_VT_1..=keysyms::KEY_XF86Switch_VT_12).contains(&raw_sym) {
+                let vt = (raw_sym - keysyms::KEY_XF86Switch_VT_1 + 1) as i32;
+                self.backend.change_vt(vt);
+                return FilterResult::Intercept(Vec::new());
+            }
+        }
+
+        let inhibited = self.shortcuts_inhibited();
+        let mut tracker = std::mem::take(&mut self.keybind_tracker);
+        let decision = tracker.evaluate(self, keycode, key_state, mods, handle, inhibited);
+        self.keybind_tracker = tracker;
+
+        match decision {
+            KeyFilterDecision::Forward => FilterResult::Forward,
+            KeyFilterDecision::Intercept(actions) => FilterResult::Intercept(actions),
+        }
+    }
+
+    /// Process any backend [`InputEvent`].
+    pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
+        match event {
+            InputEvent::Keyboard { event } => {
+                self.notify_user_activity();
+                self.ensure_physical_keymap_active();
+                let keycode = event.key_code();
+                let key_state = event.state();
+                let time = event.time();
+                let serial = SERIAL_COUNTER.next_serial();
+                let Some(keyboard) = self.seat.get_keyboard() else {
+                    return;
+                };
+                if let Some(actions) = keyboard.input(
+                    self,
+                    keycode,
+                    key_state,
+                    serial,
+                    time,
+                    |data, mods, handle| {
+                        data.handle_key_filter(keycode, key_state, mods, &handle, true)
+                    },
+                ) {
+                    self.execute_keybind_actions(actions);
+                }
+            }
+            InputEvent::PointerMotion { event } => {
+                self.notify_user_activity();
+                let delta = event.delta();
+                let delta_unaccel = event.delta_unaccel();
+                let time = event.time();
+                let cur = self
+                    .seat
+                    .get_pointer()
+                    .map(|p| p.current_location())
+                    .unwrap_or_default();
+                let next_pos = self.clamp_pointer_to_outputs(cur + delta);
+                self.move_pointer_to(next_pos, delta, delta_unaccel, time);
+            }
+            InputEvent::PointerMotionAbsolute { event } => {
+                self.notify_user_activity();
+                let Some(output) = self.primary_enabled_output() else {
+                    return;
+                };
+                let out_rect = self.output_logical_rect(&output);
+                let target_size: Size<i32, Logical> = (
+                    out_rect.width.round() as i32,
+                    out_rect.height.round() as i32,
+                )
+                    .into();
+                let pos =
+                    event.position_transformed(target_size) + Point::from((out_rect.x, out_rect.y));
+                let clamped = self.clamp_pointer_to_outputs(pos);
+                let cur = self
+                    .seat
+                    .get_pointer()
+                    .map(|p| p.current_location())
+                    .unwrap_or(clamped);
+                let delta = clamped - cur;
+                self.move_pointer_to(clamped, delta, delta, event.time());
+            }
+            InputEvent::PointerButton { event } => {
+                self.notify_user_activity();
+                let button = event.button_code();
+                let btn_state = event.state();
+                let serial = SERIAL_COUNTER.next_serial();
+                let time = event.time();
+                let Some(pointer) = self.seat.get_pointer() else {
+                    return;
+                };
+                let pos = pointer.current_location();
+
+                if btn_state == ButtonState::Pressed {
+                    let super_or_alt_held = self
+                        .seat
+                        .get_keyboard()
+                        .map(|kb| {
+                            let m = kb.modifier_state();
+                            m.logo || m.alt
+                        })
+                        .unwrap_or(false);
+
+                    if super_or_alt_held && (button == BTN_LEFT || button == BTN_RIGHT) {
+                        if let Some(hit) = self.surface_under(pos) {
+                            if let Some(win_id) = hit.window_id {
+                                self.focus_and_raise_window(win_id, serial);
+                                if !pointer.is_grabbed() {
+                                    let start_data = PointerGrabStartData {
+                                        focus: None,
+                                        button,
+                                        location: pos,
+                                    };
+                                    if button == BTN_LEFT {
+                                        self.start_pointer_move_grab(
+                                            win_id, &pointer, start_data, serial,
+                                        );
+                                    } else {
+                                        self.start_pointer_resize_grab(
+                                            win_id,
+                                            xdg_toplevel::ResizeEdge::BottomRight,
+                                            &pointer,
+                                            start_data,
+                                            serial,
+                                        );
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                    }
+
+                    self.update_focus_at(pos, serial);
+                }
+
+                pointer.button(
+                    self,
+                    &ButtonEvent {
+                        button,
+                        state: btn_state,
+                        serial,
+                        time,
+                    },
+                );
+                pointer.frame(self);
+                self.backend.request_redraw();
+            }
+            InputEvent::PointerAxis { event } => {
+                self.notify_user_activity();
+                let Some(pointer) = self.seat.get_pointer() else {
+                    return;
+                };
+                let source = event.source();
+                let horizontal_amount = event.amount(Axis::Horizontal).unwrap_or_else(|| {
+                    event.amount_v120(Axis::Horizontal).unwrap_or(0.0) * 15.0 / 120.0
+                });
+                let vertical_amount = event.amount(Axis::Vertical).unwrap_or_else(|| {
+                    event.amount_v120(Axis::Vertical).unwrap_or(0.0) * 15.0 / 120.0
+                });
+                let horizontal_discrete = event.amount_v120(Axis::Horizontal);
+                let vertical_discrete = event.amount_v120(Axis::Vertical);
+
+                let mut frame = AxisFrame::new(event.time()).source(source);
+                if horizontal_amount != 0.0 {
+                    frame = frame
+                        .relative_direction(
+                            Axis::Horizontal,
+                            event.relative_direction(Axis::Horizontal),
+                        )
+                        .value(Axis::Horizontal, horizontal_amount);
+                    if let Some(discrete) = horizontal_discrete {
+                        frame = frame.v120(Axis::Horizontal, discrete as i32);
+                    }
+                }
+                if vertical_amount != 0.0 {
+                    frame = frame
+                        .relative_direction(
+                            Axis::Vertical,
+                            event.relative_direction(Axis::Vertical),
+                        )
+                        .value(Axis::Vertical, vertical_amount);
+                    if let Some(discrete) = vertical_discrete {
+                        frame = frame.v120(Axis::Vertical, discrete as i32);
+                    }
+                }
+                if source == AxisSource::Finger {
+                    if event.amount(Axis::Horizontal) == Some(0.0) {
+                        frame = frame.stop(Axis::Horizontal);
+                    }
+                    if event.amount(Axis::Vertical) == Some(0.0) {
+                        frame = frame.stop(Axis::Vertical);
+                    }
+                }
+                pointer.axis(self, frame);
+                pointer.frame(self);
+            }
+            InputEvent::GestureSwipeBegin { event } => {
+                self.notify_user_activity();
+                if let Some(pointer) = self.seat.get_pointer() {
+                    pointer.gesture_swipe_begin(
+                        self,
+                        &GestureSwipeBeginEvent {
+                            serial: SERIAL_COUNTER.next_serial(),
+                            time: event.time(),
+                            fingers: event.fingers(),
+                        },
+                    );
+                }
+            }
+            InputEvent::GestureSwipeUpdate { event } => {
+                if let Some(pointer) = self.seat.get_pointer() {
+                    pointer.gesture_swipe_update(
+                        self,
+                        &GestureSwipeUpdateEvent {
+                            time: event.time(),
+                            delta: event.delta(),
+                        },
+                    );
+                }
+            }
+            InputEvent::GestureSwipeEnd { event } => {
+                if let Some(pointer) = self.seat.get_pointer() {
+                    pointer.gesture_swipe_end(
+                        self,
+                        &GestureSwipeEndEvent {
+                            serial: SERIAL_COUNTER.next_serial(),
+                            time: event.time(),
+                            cancelled: event.cancelled(),
+                        },
+                    );
+                }
+            }
+            InputEvent::GesturePinchBegin { event } => {
+                self.notify_user_activity();
+                if let Some(pointer) = self.seat.get_pointer() {
+                    pointer.gesture_pinch_begin(
+                        self,
+                        &GesturePinchBeginEvent {
+                            serial: SERIAL_COUNTER.next_serial(),
+                            time: event.time(),
+                            fingers: event.fingers(),
+                        },
+                    );
+                }
+            }
+            InputEvent::GesturePinchUpdate { event } => {
+                if let Some(pointer) = self.seat.get_pointer() {
+                    pointer.gesture_pinch_update(
+                        self,
+                        &GesturePinchUpdateEvent {
+                            time: event.time(),
+                            delta: event.delta(),
+                            scale: event.scale(),
+                            rotation: event.rotation(),
+                        },
+                    );
+                }
+            }
+            InputEvent::GesturePinchEnd { event } => {
+                if let Some(pointer) = self.seat.get_pointer() {
+                    pointer.gesture_pinch_end(
+                        self,
+                        &GesturePinchEndEvent {
+                            serial: SERIAL_COUNTER.next_serial(),
+                            time: event.time(),
+                            cancelled: event.cancelled(),
+                        },
+                    );
+                }
+            }
+            InputEvent::GestureHoldBegin { event } => {
+                self.notify_user_activity();
+                if let Some(pointer) = self.seat.get_pointer() {
+                    pointer.gesture_hold_begin(
+                        self,
+                        &GestureHoldBeginEvent {
+                            serial: SERIAL_COUNTER.next_serial(),
+                            time: event.time(),
+                            fingers: event.fingers(),
+                        },
+                    );
+                }
+            }
+            InputEvent::GestureHoldEnd { event } => {
+                if let Some(pointer) = self.seat.get_pointer() {
+                    pointer.gesture_hold_end(
+                        self,
+                        &GestureHoldEndEvent {
+                            serial: SERIAL_COUNTER.next_serial(),
+                            time: event.time(),
+                            cancelled: event.cancelled(),
+                        },
+                    );
+                }
+            }
+            InputEvent::TouchDown { event } => {
+                self.notify_user_activity();
+                let Some(pos) = self.touch_position_transformed(&event) else {
+                    return;
+                };
+                let serial = SERIAL_COUNTER.next_serial();
+                self.update_focus_at(pos, serial);
+                let under = self.surface_under(pos).map(|h| (h.target, h.surface_loc));
+                if let Some(touch) = self.seat.get_touch() {
+                    touch.down(
+                        self,
+                        under,
+                        &DownEvent {
+                            slot: event.slot(),
+                            location: pos,
+                            serial,
+                            time: event.time(),
+                        },
+                    );
+                }
+            }
+            InputEvent::TouchUp { event } => {
+                self.notify_user_activity();
+                if let Some(touch) = self.seat.get_touch() {
+                    touch.up(
+                        self,
+                        &UpEvent {
+                            slot: event.slot(),
+                            serial: SERIAL_COUNTER.next_serial(),
+                            time: event.time(),
+                        },
+                    );
+                }
+            }
+            InputEvent::TouchMotion { event } => {
+                self.notify_user_activity();
+                let Some(pos) = self.touch_position_transformed(&event) else {
+                    return;
+                };
+                let under = self.surface_under(pos).map(|h| (h.target, h.surface_loc));
+                if let Some(touch) = self.seat.get_touch() {
+                    touch.motion(
+                        self,
+                        under,
+                        &TouchMotion {
+                            slot: event.slot(),
+                            location: pos,
+                            time: event.time(),
+                        },
+                    );
+                }
+            }
+            InputEvent::TouchCancel { .. } => {
+                if let Some(touch) = self.seat.get_touch() {
+                    touch.cancel(self);
+                }
+            }
+            InputEvent::TouchFrame { .. } => {
+                if let Some(touch) = self.seat.get_touch() {
+                    touch.frame(self);
+                }
+            }
+            InputEvent::SwitchToggle { event } => {
+                if let Some(Switch::Lid) = event.switch() {
+                    let closed = event.state() == SwitchState::On;
+                    if self.lid_closed != closed {
+                        self.lid_closed = closed;
+                        self.recompute_output_layout();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn touch_position_transformed<I: InputBackend, E: TouchEvent<I> + AbsolutePositionEvent<I>>(
+        &self,
+        event: &E,
+    ) -> Option<Point<f64, Logical>> {
+        let output = self.primary_enabled_output()?;
+        let out_rect = self.output_logical_rect(&output);
+        let size: Size<i32, Logical> = (
+            out_rect.width.round() as i32,
+            out_rect.height.round() as i32,
+        )
+            .into();
+        Some(event.position_transformed(size) + Point::from((out_rect.x, out_rect.y)))
+    }
+
+    fn move_pointer_to(
+        &mut self,
+        next_pos: Point<f64, Logical>,
+        delta: Point<f64, Logical>,
+        delta_unaccel: Point<f64, Logical>,
+        time: InputTime,
+    ) {
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+
+        let mut locked_or_confined = false;
+        let mut confined_location = next_pos;
+
+        if let Some(current_focus) = pointer.current_focus() {
+            if let Some(wl_surf) = current_focus.wl_surface() {
+                let focus_origin = self
+                    .surface_under(pointer.current_location())
+                    .filter(|h| h.target.wl_surface().as_deref() == Some(&*wl_surf))
+                    .map(|h| h.surface_loc)
+                    .unwrap_or_default();
+                with_pointer_constraint(&wl_surf, &pointer, |constraint| {
+                    let Some(c) = constraint else {
+                        return;
+                    };
+                    if !c.is_active() {
+                        c.activate();
+                    }
+                    match &*c {
+                        PointerConstraint::Locked(_) => {
+                            locked_or_confined = true;
+                        }
+                        PointerConstraint::Confined(confined) => {
+                            if let Some(region) = confined.region() {
+                                let rel = next_pos - focus_origin;
+                                if !region.contains(rel.to_i32_floor()) {
+                                    confined_location = pointer.current_location();
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        }
+
+        let target_pos = if locked_or_confined {
+            pointer.current_location()
+        } else {
+            confined_location
+        };
+
+        let serial = SERIAL_COUNTER.next_serial();
+        let under = self
+            .surface_under(target_pos)
+            .map(|h| (h.target, h.surface_loc));
+        pointer.motion(
+            self,
+            under.clone(),
+            &MotionEvent {
+                location: target_pos,
+                serial,
+                time,
+            },
+        );
+        pointer.relative_motion(
+            self,
+            under,
+            &RelativeMotionEvent {
+                delta,
+                delta_unaccel,
+                time,
+            },
+        );
+        pointer.frame(self);
+        self.backend.request_redraw();
+    }
+
+    fn update_focus_at(&mut self, pos: Point<f64, Logical>, serial: Serial) {
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        if pointer.is_grabbed() {
+            return;
+        }
+        let Some(hit) = self.surface_under(pos) else {
+            return;
+        };
+        if let Some(win_id) = hit.window_id {
+            self.focus_and_raise_window(win_id, serial);
+            return;
+        }
+        if let Some(layer) = hit.layer_surface {
+            if layer.can_receive_keyboard_focus() {
+                if let Some(keyboard) = self.seat.get_keyboard() {
+                    keyboard.set_focus(self, Some(FocusTarget(layer.wl_surface().clone())), serial);
+                }
+            }
+            return;
+        }
+        if self.power.is_locked() {
+            if let Some(keyboard) = self.seat.get_keyboard() {
+                keyboard.set_focus(self, Some(hit.target), serial);
+            }
+        }
+    }
+
+    pub fn focus_and_raise_window(&mut self, id: WindowId, _serial: Serial) {
+        if self.power.is_locked() {
+            return;
+        }
+        if let Err(err) = self.wm.focus_window(id) {
+            warn!(?err, "failed focusing window");
+            return;
+        }
+        self.sync_wm_to_wayland();
+    }
+
+    fn clamp_pointer_to_outputs(&self, pos: Point<f64, Logical>) -> Point<f64, Logical> {
+        let mut rects = self
+            .outputs
+            .iter()
+            .filter(|o| o.enabled)
+            .filter_map(|o| self.space.output_geometry(&o.output))
+            .peekable();
+        if rects.peek().is_none() {
+            return pos;
+        }
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for r in rects {
+            min_x = min_x.min(r.loc.x as f64);
+            min_y = min_y.min(r.loc.y as f64);
+            max_x = max_x.max((r.loc.x + r.size.w - 1) as f64);
+            max_y = max_y.max((r.loc.y + r.size.h - 1) as f64);
+        }
+        Point::from((pos.x.clamp(min_x, max_x), pos.y.clamp(min_y, max_y)))
+    }
+
+    pub fn start_pointer_move_grab(
+        &mut self,
+        window_id: WindowId,
+        pointer: &smithay::input::pointer::PointerHandle<Self>,
+        start_data: PointerGrabStartData<Self>,
+        serial: Serial,
+    ) {
+        let Some(win_state) = self.wm.window(window_id) else {
+            return;
+        };
+        if win_state.fullscreen {
+            return;
+        }
+        let initial_rect = win_state.rect;
+        let grab = PointerMoveWindowGrab {
+            start_data,
+            window_id,
+            initial_rect,
+        };
+        pointer.set_grab(self, grab, serial, Focus::Clear);
+    }
+
+    pub fn start_pointer_resize_grab(
+        &mut self,
+        window_id: WindowId,
+        edges: xdg_toplevel::ResizeEdge,
+        pointer: &smithay::input::pointer::PointerHandle<Self>,
+        start_data: PointerGrabStartData<Self>,
+        serial: Serial,
+    ) {
+        let Some(win_state) = self.wm.window(window_id) else {
+            return;
+        };
+        if win_state.fullscreen {
+            return;
+        }
+        let initial_rect = win_state.rect;
+        if let Some(managed) = self.windows.get(&window_id) {
+            managed.toplevel.with_pending_state(|s| {
+                s.states.set(xdg_toplevel::State::Resizing);
+            });
+            managed.toplevel.send_pending_configure();
+        }
+        let grab = PointerResizeWindowGrab {
+            start_data,
+            window_id,
+            edges,
+            initial_rect,
+        };
+        pointer.set_grab(self, grab, serial, Focus::Clear);
+    }
+}
+
+impl<B: BackendOps + 'static> VirtualKeyboardHandler for KansoState<B> {
+    fn process_virtual_keyboard_event(&mut self, event: InputEvent<VirtualKeyboardBackend>) {
+        match event {
+            InputEvent::DeviceAdded { device } => {
+                let owner = KeymapOwner::from_virtual_device(&device);
+                self.activate_virtual_keymap(owner, device.keymap());
+            }
+            InputEvent::Special(VirtualKeyboardSpecialEvent::KeymapChanged { device }) => {
+                let owner = KeymapOwner::from_virtual_device(&device);
+                self.activate_virtual_keymap(owner, device.keymap());
+            }
+            InputEvent::Keyboard { event } => {
+                self.notify_user_activity();
+                let device = event.device();
+                let owner = KeymapOwner::from_virtual_device(&device);
+                self.activate_virtual_keymap(owner, device.keymap());
+
+                let keycode = event.key_code();
+                let key_state = event.state();
+                let time = event.time();
+                let serial = SERIAL_COUNTER.next_serial();
+                let Some(keyboard) = self.seat.get_keyboard() else {
+                    return;
+                };
+
+                let grab_client = self.seat.input_method().keyboard_grab_client();
+                let from_grabbing_ime = grab_client.is_some() && grab_client == device.client();
+
+                let Some((filter_result, mods_changed)) = keyboard.input_intercept(
+                    device.source(),
+                    self,
+                    keycode,
+                    key_state,
+                    |data, mods, handle| {
+                        if from_grabbing_ime {
+                            FilterResult::Forward
+                        } else {
+                            data.handle_key_filter(keycode, key_state, mods, &handle, false)
+                        }
+                    },
+                ) else {
+                    return;
+                };
+
+                if let FilterResult::Intercept(actions) = filter_result {
+                    self.execute_keybind_actions(actions);
+                    return;
+                }
+
+                // Always bypass `zwp_input_method_keyboard_grab_v2` for virtual keyboard
+                // events when an IME grab is active so fcitx5/wtype/dictation never loop.
+                if self.seat.input_method().keyboard_grabbed() || from_grabbing_ime {
+                    keyboard
+                        .input_forward_bypassing_grab(self, keycode, key_state, serial, time, true);
+                } else {
+                    keyboard.input_forward(self, keycode, key_state, serial, time, mods_changed);
+                }
+            }
+            InputEvent::Special(VirtualKeyboardSpecialEvent::Modifiers {
+                device,
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+            }) => {
+                let owner = KeymapOwner::from_virtual_device(&device);
+                self.activate_virtual_keymap(owner, device.keymap());
+                if let Some(keyboard) = self.seat.get_keyboard() {
+                    keyboard.with_xkb_state(self, |mut ctx| {
+                        ctx.set_modifier_mask(mods_depressed, mods_latched, mods_locked, group)
+                    });
+                }
+            }
+            InputEvent::DeviceRemoved { device } => {
+                let owner = KeymapOwner::from_virtual_device(&device);
+                if let Some(keyboard) = self.seat.get_keyboard() {
+                    keyboard.release_source(self, device.source());
+                }
+                if self.active_keymap_owner == owner {
+                    self.ensure_physical_keymap_active();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// Hash-based stable identifier for virtual keyboard devices without accessing private fields.
+impl KeymapOwner {
+    pub fn from_virtual_device(
+        device: &smithay::wayland::virtual_keyboard::VirtualKeyboardDevice,
+    ) -> Self {
+        use std::hash::{Hash, Hasher};
+        struct Fnv(u64);
+        impl Hasher for Fnv {
+            fn finish(&self) -> u64 {
+                self.0
+            }
+            fn write(&mut self, bytes: &[u8]) {
+                for &b in bytes {
+                    self.0 ^= u64::from(b);
+                    self.0 = self.0.wrapping_mul(0x100000001b3);
+                }
+            }
+        }
+        let mut h = Fnv(0xcbf29ce484222325);
+        device.hash(&mut h);
+        let raw = h.finish();
+        Self::Virtual(ObjectIdKey((raw ^ (raw >> 32)) as u32))
+    }
+}
+
+/// Interactive pointer move grab updating `StackingManager::move_window`.
+pub struct PointerMoveWindowGrab<B: BackendOps + 'static> {
+    start_data: PointerGrabStartData<KansoState<B>>,
+    window_id: WindowId,
+    initial_rect: LogicalRect,
+}
+
+impl<B: BackendOps + 'static> PointerGrab<KansoState<B>> for PointerMoveWindowGrab<B> {
+    fn motion(
+        &mut self,
+        data: &mut KansoState<B>,
+        handle: &mut PointerInnerHandle<'_, KansoState<B>>,
+        _focus: Option<(FocusTarget, Point<f64, Logical>)>,
+        event: &MotionEvent,
+    ) {
+        handle.motion(data, None, event);
+        let delta = event.location - self.start_data.location;
+        let new_rect = LogicalRect::new(
+            self.initial_rect.x + delta.x,
+            self.initial_rect.y + delta.y,
+            self.initial_rect.width,
+            self.initial_rect.height,
+        );
+        if data.wm.move_window(self.window_id, new_rect).is_ok() {
+            if let Some(output) = data.output_at(event.location) {
+                let _ = data
+                    .wm
+                    .set_window_output(self.window_id, OutputId::new(output.name()));
+            }
+            data.sync_wm_to_wayland();
+        }
+    }
+
+    fn relative_motion(
+        &mut self,
+        data: &mut KansoState<B>,
+        handle: &mut PointerInnerHandle<'_, KansoState<B>>,
+        focus: Option<(FocusTarget, Point<f64, Logical>)>,
+        event: &RelativeMotionEvent,
+    ) {
+        handle.relative_motion(data, focus, event);
+    }
+
+    fn button(
+        &mut self,
+        data: &mut KansoState<B>,
+        handle: &mut PointerInnerHandle<'_, KansoState<B>>,
+        event: &ButtonEvent,
+    ) {
+        handle.button(data, event);
+        if handle.current_pressed().is_empty() {
+            handle.unset_grab(self, data, event.serial, event.time, true);
+        }
+    }
+
+    fn axis(
+        &mut self,
+        data: &mut KansoState<B>,
+        handle: &mut PointerInnerHandle<'_, KansoState<B>>,
+        details: AxisFrame,
+    ) {
+        handle.axis(data, details);
+    }
+
+    fn frame(
+        &mut self,
+        data: &mut KansoState<B>,
+        handle: &mut PointerInnerHandle<'_, KansoState<B>>,
+    ) {
+        handle.frame(data);
+    }
+
+    fn gesture_swipe_begin(
+        &mut self,
+        data: &mut KansoState<B>,
+        handle: &mut PointerInnerHandle<'_, KansoState<B>>,
+        event: &GestureSwipeBeginEvent,
+    ) {
+        handle.gesture_swipe_begin(data, event);
+    }
+
+    fn gesture_swipe_update(
+        &mut self,
+        data: &mut KansoState<B>,
+        handle: &mut PointerInnerHandle<'_, KansoState<B>>,
+        event: &GestureSwipeUpdateEvent,
+    ) {
+        handle.gesture_swipe_update(data, event);
+    }
+
+    fn gesture_swipe_end(
+        &mut self,
+        data: &mut KansoState<B>,
+        handle: &mut PointerInnerHandle<'_, KansoState<B>>,
+        event: &GestureSwipeEndEvent,
+    ) {
+        handle.gesture_swipe_end(data, event);
+    }
+
+    fn gesture_pinch_begin(
+        &mut self,
+        data: &mut KansoState<B>,
+        handle: &mut PointerInnerHandle<'_, KansoState<B>>,
+        event: &GesturePinchBeginEvent,
+    ) {
+        handle.gesture_pinch_begin(data, event);
+    }
+
+    fn gesture_pinch_update(
+        &mut self,
+        data: &mut KansoState<B>,
+        handle: &mut PointerInnerHandle<'_, KansoState<B>>,
+        event: &GesturePinchUpdateEvent,
+    ) {
+        handle.gesture_pinch_update(data, event);
+    }
+
+    fn gesture_pinch_end(
+        &mut self,
+        data: &mut KansoState<B>,
+        handle: &mut PointerInnerHandle<'_, KansoState<B>>,
+        event: &GesturePinchEndEvent,
+    ) {
+        handle.gesture_pinch_end(data, event);
+    }
+
+    fn gesture_hold_begin(
+        &mut self,
+        data: &mut KansoState<B>,
+        handle: &mut PointerInnerHandle<'_, KansoState<B>>,
+        event: &GestureHoldBeginEvent,
+    ) {
+        handle.gesture_hold_begin(data, event);
+    }
+
+    fn gesture_hold_end(
+        &mut self,
+        data: &mut KansoState<B>,
+        handle: &mut PointerInnerHandle<'_, KansoState<B>>,
+        event: &GestureHoldEndEvent,
+    ) {
+        handle.gesture_hold_end(data, event);
+    }
+
+    fn start_data(&self) -> &PointerGrabStartData<KansoState<B>> {
+        &self.start_data
+    }
+
+    fn unset(&mut self, _data: &mut KansoState<B>) {}
+}
+
+/// Interactive pointer resize grab updating `StackingManager::resize_window`.
+pub struct PointerResizeWindowGrab<B: BackendOps + 'static> {
+    start_data: PointerGrabStartData<KansoState<B>>,
+    window_id: WindowId,
+    edges: xdg_toplevel::ResizeEdge,
+    initial_rect: LogicalRect,
+}
+
+impl<B: BackendOps + 'static> PointerGrab<KansoState<B>> for PointerResizeWindowGrab<B> {
+    fn motion(
+        &mut self,
+        data: &mut KansoState<B>,
+        handle: &mut PointerInnerHandle<'_, KansoState<B>>,
+        _focus: Option<(FocusTarget, Point<f64, Logical>)>,
+        event: &MotionEvent,
+    ) {
+        handle.motion(data, None, event);
+        let delta = event.location - self.start_data.location;
+        let min_w = 120.0;
+        let min_h = 80.0;
+
+        let mut x = self.initial_rect.x;
+        let mut y = self.initial_rect.y;
+        let mut w = self.initial_rect.width;
+        let mut h = self.initial_rect.height;
+
+        let resize_left = matches!(
+            self.edges,
+            xdg_toplevel::ResizeEdge::Left
+                | xdg_toplevel::ResizeEdge::TopLeft
+                | xdg_toplevel::ResizeEdge::BottomLeft
+        );
+        let resize_right = matches!(
+            self.edges,
+            xdg_toplevel::ResizeEdge::Right
+                | xdg_toplevel::ResizeEdge::TopRight
+                | xdg_toplevel::ResizeEdge::BottomRight
+        );
+        let resize_top = matches!(
+            self.edges,
+            xdg_toplevel::ResizeEdge::Top
+                | xdg_toplevel::ResizeEdge::TopLeft
+                | xdg_toplevel::ResizeEdge::TopRight
+        );
+        let resize_bottom = matches!(
+            self.edges,
+            xdg_toplevel::ResizeEdge::Bottom
+                | xdg_toplevel::ResizeEdge::BottomLeft
+                | xdg_toplevel::ResizeEdge::BottomRight
+        );
+
+        if resize_right {
+            w = (self.initial_rect.width + delta.x).max(min_w);
+        } else if resize_left {
+            let new_w = (self.initial_rect.width - delta.x).max(min_w);
+            x = self.initial_rect.right() - new_w;
+            w = new_w;
+        }
+
+        if resize_bottom {
+            h = (self.initial_rect.height + delta.y).max(min_h);
+        } else if resize_top {
+            let new_h = (self.initial_rect.height - delta.y).max(min_h);
+            y = self.initial_rect.bottom() - new_h;
+            h = new_h;
+        }
+
+        let new_rect = LogicalRect::new(x, y, w, h);
+        if data.wm.resize_window(self.window_id, new_rect).is_ok() {
+            data.sync_wm_to_wayland();
+        }
+    }
+
+    fn relative_motion(
+        &mut self,
+        data: &mut KansoState<B>,
+        handle: &mut PointerInnerHandle<'_, KansoState<B>>,
+        focus: Option<(FocusTarget, Point<f64, Logical>)>,
+        event: &RelativeMotionEvent,
+    ) {
+        handle.relative_motion(data, focus, event);
+    }
+
+    fn button(
+        &mut self,
+        data: &mut KansoState<B>,
+        handle: &mut PointerInnerHandle<'_, KansoState<B>>,
+        event: &ButtonEvent,
+    ) {
+        handle.button(data, event);
+        if handle.current_pressed().is_empty() {
+            handle.unset_grab(self, data, event.serial, event.time, true);
+        }
+    }
+
+    fn axis(
+        &mut self,
+        data: &mut KansoState<B>,
+        handle: &mut PointerInnerHandle<'_, KansoState<B>>,
+        details: AxisFrame,
+    ) {
+        handle.axis(data, details);
+    }
+
+    fn frame(
+        &mut self,
+        data: &mut KansoState<B>,
+        handle: &mut PointerInnerHandle<'_, KansoState<B>>,
+    ) {
+        handle.frame(data);
+    }
+
+    fn gesture_swipe_begin(
+        &mut self,
+        data: &mut KansoState<B>,
+        handle: &mut PointerInnerHandle<'_, KansoState<B>>,
+        event: &GestureSwipeBeginEvent,
+    ) {
+        handle.gesture_swipe_begin(data, event);
+    }
+
+    fn gesture_swipe_update(
+        &mut self,
+        data: &mut KansoState<B>,
+        handle: &mut PointerInnerHandle<'_, KansoState<B>>,
+        event: &GestureSwipeUpdateEvent,
+    ) {
+        handle.gesture_swipe_update(data, event);
+    }
+
+    fn gesture_swipe_end(
+        &mut self,
+        data: &mut KansoState<B>,
+        handle: &mut PointerInnerHandle<'_, KansoState<B>>,
+        event: &GestureSwipeEndEvent,
+    ) {
+        handle.gesture_swipe_end(data, event);
+    }
+
+    fn gesture_pinch_begin(
+        &mut self,
+        data: &mut KansoState<B>,
+        handle: &mut PointerInnerHandle<'_, KansoState<B>>,
+        event: &GesturePinchBeginEvent,
+    ) {
+        handle.gesture_pinch_begin(data, event);
+    }
+
+    fn gesture_pinch_update(
+        &mut self,
+        data: &mut KansoState<B>,
+        handle: &mut PointerInnerHandle<'_, KansoState<B>>,
+        event: &GesturePinchUpdateEvent,
+    ) {
+        handle.gesture_pinch_update(data, event);
+    }
+
+    fn gesture_pinch_end(
+        &mut self,
+        data: &mut KansoState<B>,
+        handle: &mut PointerInnerHandle<'_, KansoState<B>>,
+        event: &GesturePinchEndEvent,
+    ) {
+        handle.gesture_pinch_end(data, event);
+    }
+
+    fn gesture_hold_begin(
+        &mut self,
+        data: &mut KansoState<B>,
+        handle: &mut PointerInnerHandle<'_, KansoState<B>>,
+        event: &GestureHoldBeginEvent,
+    ) {
+        handle.gesture_hold_begin(data, event);
+    }
+
+    fn gesture_hold_end(
+        &mut self,
+        data: &mut KansoState<B>,
+        handle: &mut PointerInnerHandle<'_, KansoState<B>>,
+        event: &GestureHoldEndEvent,
+    ) {
+        handle.gesture_hold_end(data, event);
+    }
+
+    fn start_data(&self) -> &PointerGrabStartData<KansoState<B>> {
+        &self.start_data
+    }
+
+    fn unset(&mut self, data: &mut KansoState<B>) {
+        if let Some(managed) = data.windows.get(&self.window_id) {
+            managed.toplevel.with_pending_state(|s| {
+                s.states.unset(xdg_toplevel::State::Resizing);
+            });
+            managed.toplevel.send_pending_configure();
+        }
+    }
+}
