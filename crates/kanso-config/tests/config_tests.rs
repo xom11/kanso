@@ -475,6 +475,73 @@ fn launcher_file_via_launcher_and_outputs_sections() {
 }
 
 #[test]
+fn launcher_table_chords_index_into_keybinds_with_explicit_override() {
+    let dir = TempDir::new().unwrap();
+    write_file(
+        dir.path(),
+        "launch-app.toml",
+        r#"
+launch = "confirm"
+"ctrl+super+alt+a" = "Anki"
+"ctrl+super+alt+b" = { app = "Brave || Brave Browser", launch = "always" }
+"#,
+    );
+    let root = write_file(
+        dir.path(),
+        "config.toml",
+        r#"
+[launcher]
+file = "launch-app.toml"
+command_template = "~/.config/kanso/launch-app.sh {flag} {chain}"
+
+[[keybind]]
+key = "C-W-A-b"
+action = "close"
+"#,
+    );
+
+    let validated = load_and_validate(&root).unwrap();
+
+    let combo_a = KeyCombo::parse("C-W-A-a").unwrap();
+    assert_eq!(
+        validated
+            .lookup_keybind(&combo_a, TriggerPhase::Press)
+            .unwrap()
+            .action,
+        ActionConfig::LaunchApp {
+            candidates: vec!["Anki".to_string()],
+            launch_mode: LaunchMode::Confirm,
+        }
+    );
+
+    // Explicit `[[keybind]]` overrides the launcher entry for the same chord on Press.
+    let combo_b = KeyCombo::parse("C-W-A-b").unwrap();
+    assert_eq!(
+        validated
+            .lookup_keybind(&combo_b, TriggerPhase::Press)
+            .unwrap()
+            .action,
+        ActionConfig::Close
+    );
+
+    // Invalid chord inside `launch-app.toml` surfaces as `InvalidLauncherEntry`.
+    write_file(
+        dir.path(),
+        "bad-launch.toml",
+        "\"Invalid+NotARealKey\" = \"Foo\"\n",
+    );
+    let bad_root = write_file(
+        dir.path(),
+        "bad-config.toml",
+        "[launcher]\nfile = \"bad-launch.toml\"\n",
+    );
+    let errs = load_and_validate(&bad_root).unwrap_err();
+    assert!(errs
+        .iter()
+        .any(|e| matches!(e, ConfigError::InvalidLauncherEntry { .. })));
+}
+
+#[test]
 fn window_rule_regex_validation_and_matching() {
     let bad_regex = r#"
 [[window_rule]]

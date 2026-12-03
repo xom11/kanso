@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use kanso_config::{load_and_validate, ValidatedConfig};
+use kanso_config::{load_and_validate, AutostartCommand, ValidatedConfig};
 use kanso_core::{
     ConnectorSnapshot, DecorationMode, LogicalRect, OutputId, OutputMode, OutputPolicyEngine,
     PowerEvent, StackingManager, WindowId, WindowState, WorkspaceId,
@@ -115,7 +115,7 @@ use super::session::SessionGuard;
 use super::util::{
     convert_decoration_mode, convert_mru_scope, convert_output_mode, convert_scale_rules,
     convert_window_rules, lock_or_recover, output_mode_name, parse_edge_str, parse_output_mode_str,
-    SpawnEnv,
+    spawn_command, spawn_shell, SpawnEnv,
 };
 use super::watcher::ConfigWatcher;
 use super::xwayland::XwaylandSupervisor;
@@ -387,6 +387,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
                 &socket_name,
                 &sock_str,
                 xwayland.as_ref().and_then(XwaylandSupervisor::display_name),
+                &config.config.env,
             ))
         } else {
             None
@@ -472,6 +473,25 @@ impl<B: BackendOps + 'static> KansoState<B> {
                 .as_ref()
                 .and_then(XwaylandSupervisor::display_name)
                 .map(str::to_owned),
+            extra: self.config.config.env.clone(),
+        }
+    }
+
+    /// Spawn configured `[[autostart]]` commands once at standalone session startup.
+    pub fn run_autostart(&self) {
+        if self.config.autostart.is_empty() {
+            return;
+        }
+        let env = self.spawn_env();
+        info!(
+            count = self.config.autostart.len(),
+            "spawning autostart commands"
+        );
+        for cmd in &self.config.autostart {
+            match cmd {
+                AutostartCommand::Exec(argv) => spawn_command(argv, &env),
+                AutostartCommand::ExecShell(shell_cmd) => spawn_shell(shell_cmd, &env),
+            }
         }
     }
 

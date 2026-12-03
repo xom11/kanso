@@ -579,6 +579,9 @@ pub fn run(
 
     let _ = input_cfg;
 
+    // Autostart runs strictly once per standalone DRM session (never in `--winit` or `--headless`).
+    state.run_autostart();
+
     info!(
         wayland_display = %state.socket_name,
         ipc_socket = %state.ipc.socket_path().display(),

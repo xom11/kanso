@@ -426,8 +426,42 @@ fn finalize_and_validate(
         }
     }
 
-    let mut keybinds = Vec::with_capacity(config.keybind.len());
+    let (launcher_file, launcher_table) =
+        resolve_and_load_launcher(&config, root_path, &mut errors);
+
+    let launcher_len = launcher_table.as_ref().map_or(0, |t| t.entries.len());
+    let mut keybinds = Vec::with_capacity(launcher_len + config.keybind.len());
     let mut keybind_index: BTreeMap<(KeyCombo, TriggerPhase), usize> = BTreeMap::new();
+
+    if let Some(ref table) = launcher_table {
+        let launcher_source = launcher_file
+            .clone()
+            .unwrap_or_else(|| root_path.to_path_buf());
+        for entry in table.entries.values() {
+            let combo = match KeyCombo::parse(&entry.chord) {
+                Ok(c) => c,
+                Err(message) => {
+                    errors.push(ConfigError::InvalidLauncherEntry {
+                        path: launcher_source.clone(),
+                        chord: entry.chord.clone(),
+                        message,
+                    });
+                    continue;
+                }
+            };
+            let pos = keybinds.len();
+            keybinds.push(ValidatedKeybind {
+                combo: combo.clone(),
+                on: TriggerPhase::Press,
+                action: ActionConfig::LaunchApp {
+                    candidates: entry.candidates.clone(),
+                    launch_mode: entry.launch,
+                },
+                source_file: launcher_source.clone(),
+            });
+            keybind_index.insert((combo, TriggerPhase::Press), pos);
+        }
+    }
 
     for (idx, kb) in config.keybind.iter().enumerate() {
         let source_file = keybind_sources
@@ -538,9 +572,6 @@ fn finalize_and_validate(
             source_file,
         });
     }
-
-    let (launcher_file, launcher_table) =
-        resolve_and_load_launcher(&config, root_path, &mut errors);
 
     if !errors.is_empty() {
         return Err(errors);

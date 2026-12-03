@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
@@ -23,11 +24,16 @@ pub struct SpawnEnv {
     pub wayland_display: Option<String>,
     pub kanso_socket: Option<String>,
     pub x11_display: Option<String>,
+    pub extra: BTreeMap<String, String>,
 }
 
 impl SpawnEnv {
-    /// Spawn a child command with Wayland/Kanso session environment variables.
+    /// Spawn a child command with custom `[env]` entries and core Wayland/Kanso session variables.
+    /// Custom `[env]` entries are applied first so core compositor session variables cannot be clobbered.
     pub fn apply(&self, cmd: &mut Command) {
+        for (key, value) in &self.extra {
+            cmd.env(key, value);
+        }
         if let Some(ref wd) = self.wayland_display {
             cmd.env("WAYLAND_DISPLAY", wd);
         }
@@ -214,5 +220,64 @@ fn is_executable_file(path: &Path) -> bool {
     match std::fs::metadata(path) {
         Ok(meta) => meta.is_file() && (meta.permissions().mode() & 0o111 != 0),
         Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use super::*;
+
+    #[test]
+    fn spawn_env_applies_extra_without_clobbering_core_vars() {
+        let mut extra = BTreeMap::new();
+        extra.insert("XCURSOR_THEME".to_string(), "Adwaita".to_string());
+        extra.insert("GLFW_IM_MODULE".to_string(), "ibus".to_string());
+        extra.insert("WAYLAND_DISPLAY".to_string(), "overridden".to_string());
+        extra.insert("KANSO_SOCKET".to_string(), "/tmp/bad.sock".to_string());
+        extra.insert("DISPLAY".to_string(), ":99".to_string());
+        extra.insert("XDG_CURRENT_DESKTOP".to_string(), "other".to_string());
+        extra.insert("XDG_SESSION_TYPE".to_string(), "x11".to_string());
+
+        let env = SpawnEnv {
+            wayland_display: Some("wayland-7".to_string()),
+            kanso_socket: Some("/tmp/kanso-7.sock".to_string()),
+            x11_display: Some(":1".to_string()),
+            extra,
+        };
+
+        let mut cmd = Command::new("true");
+        env.apply(&mut cmd);
+
+        let resolved: BTreeMap<&OsStr, Option<&OsStr>> = cmd.get_envs().collect();
+        assert_eq!(
+            resolved.get(OsStr::new("XCURSOR_THEME")),
+            Some(&Some(OsStr::new("Adwaita")))
+        );
+        assert_eq!(
+            resolved.get(OsStr::new("GLFW_IM_MODULE")),
+            Some(&Some(OsStr::new("ibus")))
+        );
+        assert_eq!(
+            resolved.get(OsStr::new("WAYLAND_DISPLAY")),
+            Some(&Some(OsStr::new("wayland-7")))
+        );
+        assert_eq!(
+            resolved.get(OsStr::new("KANSO_SOCKET")),
+            Some(&Some(OsStr::new("/tmp/kanso-7.sock")))
+        );
+        assert_eq!(
+            resolved.get(OsStr::new("DISPLAY")),
+            Some(&Some(OsStr::new(":1")))
+        );
+        assert_eq!(
+            resolved.get(OsStr::new("XDG_CURRENT_DESKTOP")),
+            Some(&Some(OsStr::new("kanso")))
+        );
+        assert_eq!(
+            resolved.get(OsStr::new("XDG_SESSION_TYPE")),
+            Some(&Some(OsStr::new("wayland")))
+        );
     }
 }

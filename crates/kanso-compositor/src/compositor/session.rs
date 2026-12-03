@@ -1,7 +1,16 @@
+use std::collections::BTreeMap;
 use std::process::{Command, Stdio};
 
 use sd_notify::NotifyState;
 use tracing::{debug, warn};
+
+const CORE_SESSION_VARS: &[&str] = &[
+    "WAYLAND_DISPLAY",
+    "KANSO_SOCKET",
+    "DISPLAY",
+    "XDG_CURRENT_DESKTOP",
+    "XDG_SESSION_TYPE",
+];
 
 /// Manages systemd user environment export and `kanso-session.target` lifetime
 /// for standalone `drm` sessions. Never used in nested `--winit` or `--headless`.
@@ -12,7 +21,22 @@ pub struct SessionGuard {
 
 impl SessionGuard {
     /// Export session environment variables and start `kanso-session.target` (best effort).
-    pub fn start(wayland_display: &str, kanso_socket: &str, x11_display: Option<&str>) -> Self {
+    pub fn start(
+        wayland_display: &str,
+        kanso_socket: &str,
+        x11_display: Option<&str>,
+        extra_env: &BTreeMap<String, String>,
+    ) -> Self {
+        let mut systemctl_args = vec![
+            "--user".to_string(),
+            "import-environment".to_string(),
+            "WAYLAND_DISPLAY".to_string(),
+            "KANSO_SOCKET".to_string(),
+            "DISPLAY".to_string(),
+            "XDG_CURRENT_DESKTOP".to_string(),
+            "XDG_SESSION_TYPE".to_string(),
+        ];
+
         let mut import_vars = vec![
             format!("WAYLAND_DISPLAY={wayland_display}"),
             format!("KANSO_SOCKET={kanso_socket}"),
@@ -23,21 +47,23 @@ impl SessionGuard {
             import_vars.push(format!("DISPLAY={disp}"));
         }
 
+        for (key, value) in extra_env {
+            if CORE_SESSION_VARS.contains(&key.as_str()) {
+                continue;
+            }
+            systemctl_args.push(key.clone());
+            import_vars.push(format!("{key}={value}"));
+        }
+
+        let systemctl_refs: Vec<&str> = systemctl_args.iter().map(String::as_str).collect();
         // Best-effort systemd user environment update
         run_best_effort(
             "systemctl",
-            &[
-                "--user",
-                "import-environment",
-                "WAYLAND_DISPLAY",
-                "KANSO_SOCKET",
-                "DISPLAY",
-                "XDG_CURRENT_DESKTOP",
-                "XDG_SESSION_TYPE",
-            ],
+            &systemctl_refs,
             wayland_display,
             kanso_socket,
             x11_display,
+            extra_env,
         );
 
         let mut dbus_args: Vec<&str> = vec!["--systemd"];
@@ -50,6 +76,7 @@ impl SessionGuard {
             wayland_display,
             kanso_socket,
             x11_display,
+            extra_env,
         );
 
         run_best_effort(
@@ -58,6 +85,7 @@ impl SessionGuard {
             wayland_display,
             kanso_socket,
             x11_display,
+            extra_env,
         );
 
         if let Err(err) = sd_notify::notify(&[NotifyState::Ready]) {
@@ -103,16 +131,20 @@ fn run_best_effort(
     wayland_display: &str,
     kanso_socket: &str,
     x11_display: Option<&str>,
+    extra_env: &BTreeMap<String, String>,
 ) {
     let mut cmd = Command::new(program);
     cmd.args(args)
-        .env("WAYLAND_DISPLAY", wayland_display)
-        .env("KANSO_SOCKET", kanso_socket)
-        .env("XDG_CURRENT_DESKTOP", "kanso")
-        .env("XDG_SESSION_TYPE", "wayland")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    for (key, value) in extra_env {
+        cmd.env(key, value);
+    }
+    cmd.env("WAYLAND_DISPLAY", wayland_display)
+        .env("KANSO_SOCKET", kanso_socket)
+        .env("XDG_CURRENT_DESKTOP", "kanso")
+        .env("XDG_SESSION_TYPE", "wayland");
     if let Some(disp) = x11_display {
         cmd.env("DISPLAY", disp);
     }
