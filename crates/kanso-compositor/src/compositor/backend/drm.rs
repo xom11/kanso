@@ -1778,6 +1778,8 @@ impl KansoState<DrmBackend> {
 
 #[cfg(test)]
 mod tests {
+    use smithay::backend::drm::compositor::FrameFlags;
+
     use super::*;
 
     #[test]
