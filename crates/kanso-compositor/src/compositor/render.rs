@@ -254,7 +254,7 @@ where
                 ));
                 let pos = (rel_cursor - hotspot_logical)
                     .to_physical(scale)
-                    .to_i32_round()
+                    .to_i32_round::<i32>()
                     .to_f64();
                 if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
                     renderer,
@@ -456,7 +456,7 @@ pub fn has_eligible_frame_callbacks(
     space: &Space<Window>,
     output: &Output,
 ) -> bool {
-    let mut found = false;
+    let found = std::cell::Cell::new(false);
     if locked {
         if let Some(mo) = outputs.iter().find(|o| &o.output == output) {
             if let Some(ref lock_surface) = mo.lock_surface {
@@ -475,25 +475,29 @@ pub fn has_eligible_frame_callbacks(
                         }
                     },
                     |surface, states, _| {
-                        if !found && surface_has_eligible_frame_callbacks(surface, states, output) {
-                            found = true;
+                        if !found.get()
+                            && surface_has_eligible_frame_callbacks(surface, states, output)
+                        {
+                            found.set(true);
                         }
                     },
-                    |_, _, _| !found,
+                    |_, _, _| !found.get(),
                 );
             }
         }
-        return found;
+        return found.get();
     }
 
     for window in space.elements() {
         if space.outputs_for_element(window).contains(output) {
             window.with_surfaces(|surface, surf_states| {
-                if !found && surface_has_eligible_frame_callbacks(surface, surf_states, output) {
-                    found = true;
+                if !found.get()
+                    && surface_has_eligible_frame_callbacks(surface, surf_states, output)
+                {
+                    found.set(true);
                 }
             });
-            if found {
+            if found.get() {
                 return true;
             }
         }
@@ -502,11 +506,11 @@ pub fn has_eligible_frame_callbacks(
     let map = layer_map_for_output(output);
     for layer in map.layers() {
         layer.with_surfaces(|surface, surf_states| {
-            if !found && surface_has_eligible_frame_callbacks(surface, surf_states, output) {
-                found = true;
+            if !found.get() && surface_has_eligible_frame_callbacks(surface, surf_states, output) {
+                found.set(true);
             }
         });
-        if found {
+        if found.get() {
             return true;
         }
     }

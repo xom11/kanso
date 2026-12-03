@@ -60,7 +60,7 @@ use smithay::wayland::fractional_scale::{
 use smithay::wayland::idle_inhibit::{IdleInhibitHandler, IdleInhibitManagerState};
 use smithay::wayland::idle_notify::{IdleNotifierHandler, IdleNotifierState};
 use smithay::wayland::input_method::{
-    InputMethodHandler, InputMethodManagerState, PopupSurface as ImPopupSurface,
+    InputMethodHandler, InputMethodManagerState, InputMethodSeat, PopupSurface as ImPopupSurface,
 };
 use smithay::wayland::keyboard_shortcuts_inhibit::{
     KeyboardShortcutsInhibitHandler, KeyboardShortcutsInhibitState, KeyboardShortcutsInhibitor,
@@ -722,7 +722,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
             xw.on_socket_ready(
                 active_idx,
                 &self.config.config.xwayland,
-                &self.display_handle,
+                &mut self.display_handle,
                 &self.handle,
             )
         } else {
@@ -1704,7 +1704,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
                     self.backend.request_redraw_output(&out);
                     targeted = true;
                 }
-                if !targeted && !managed.is_minimized {
+                if !targeted && self.wm.window(win_id).is_some_and(|w| !w.minimized) {
                     if let Some(out) = self.output_for_window(win_id) {
                         self.backend.request_redraw_output(&out);
                     }

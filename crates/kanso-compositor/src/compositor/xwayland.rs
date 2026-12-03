@@ -140,7 +140,7 @@ impl XwaylandSupervisor {
         &mut self,
         active_idx: usize,
         cfg: &XwaylandConfig,
-        display_handle: &DisplayHandle,
+        display_handle: &mut DisplayHandle,
         loop_handle: &LoopHandle<'static, KansoState<B>>,
     ) -> PostAction {
         for (idx, tok) in self.listener_tokens.iter().enumerate() {
@@ -229,7 +229,7 @@ impl XwaylandSupervisor {
     fn spawn_with_rate_limit(
         &mut self,
         cfg: &XwaylandConfig,
-        display_handle: &DisplayHandle,
+        display_handle: &mut DisplayHandle,
     ) -> bool {
         if self.rate_limit_exhausted() {
             warn!(
@@ -287,7 +287,7 @@ impl XwaylandSupervisor {
         unsafe {
             cmd.pre_exec(move || {
                 for &raw_fd in &passed_fds {
-                    let bfd = unsafe { BorrowedFd::borrow_raw(raw_fd) };
+                    let bfd = BorrowedFd::borrow_raw(raw_fd);
                     let flags = fcntl_getfd(bfd)
                         .map_err(|err| std::io::Error::from_raw_os_error(err.raw_os_error()))?;
                     fcntl_setfd(bfd, flags.difference(FdFlags::CLOEXEC))
