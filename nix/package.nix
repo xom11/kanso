@@ -104,24 +104,25 @@ in
     in ''
       wrapProgram "$out/bin/kanso" \
         --suffix PATH : "${lib.makeBinPath wrapperBins}"
+
       mkdir -p "$out/share/wayland-sessions" "$out/share/xdg-desktop-portal"
 
-        cat <<'EOF' > "$out/share/wayland-sessions/kanso.desktop"
-        [Desktop Entry]
-        Name=Kanso
-        Comment=Modern stacking Wayland compositor
-        Exec=kanso
-        TryExec=kanso
-        Type=Application
-        DesktopNames=kanso
-        EOF
+      cat <<'EOF' > "$out/share/wayland-sessions/kanso.desktop"
+      [Desktop Entry]
+      Name=Kanso
+      Comment=Modern stacking Wayland compositor
+      Exec=kanso
+      TryExec=kanso
+      Type=Application
+      DesktopNames=kanso
+      EOF
 
-        cat <<'EOF' > "$out/share/xdg-desktop-portal/kanso-portals.conf"
-        [preferred]
-        default=gtk
-        org.freedesktop.impl.portal.ScreenCast=wlr
-        org.freedesktop.impl.portal.Screenshot=wlr
-        EOF
+      cat <<'EOF' > "$out/share/xdg-desktop-portal/kanso-portals.conf"
+      [preferred]
+      default=gtk
+      org.freedesktop.impl.portal.ScreenCast=wlr
+      org.freedesktop.impl.portal.Screenshot=wlr
+      EOF
     '';
 
     passthru.providedSessions = ["kanso"];
