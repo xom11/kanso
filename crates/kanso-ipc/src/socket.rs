@@ -36,6 +36,60 @@ pub enum IpcError {
     UnexpectedResponse(String),
 }
 
+/// Return the per-UID fallback IPC runtime directory (`<temp_dir>/kanso-<uid>`).
+pub fn fallback_runtime_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        env::temp_dir().join(format!("kanso-{}", current_euid()))
+    }
+    #[cfg(not(unix))]
+    {
+        env::temp_dir().join("kanso")
+    }
+}
+
+#[cfg(unix)]
+fn current_euid() -> u32 {
+    nix::unistd::Uid::effective().as_raw()
+}
+
+fn is_secure_runtime_dir(dir: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if meta.uid() != current_euid() {
+            return false;
+        }
+        if (meta.permissions().mode() & 0o077) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_safe_socket_entry(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != current_euid() {
+            return false;
+        }
+    }
+    true
+}
+
 /// Resolve the Kanso IPC Unix socket path from explicit inputs.
 ///
 /// Precedence:
@@ -43,6 +97,9 @@ pub enum IpcError {
 /// 2. `<runtime_dir>/kanso-<WAYLAND_DISPLAY>.sock` (default display `"wayland-0"`) if it exists.
 /// 3. First lexicographical `<runtime_dir>/kanso-*.sock` found via directory scan.
 /// 4. Primary `<runtime_dir>/kanso-<WAYLAND_DISPLAY>.sock` fallback path.
+///
+/// `<runtime_dir>` uses `xdg_runtime_dir` only if it does not exist yet or passes `0o700`,
+/// same-UID, non-symlink checks; otherwise it falls back to `<temp_dir>/kanso-<uid>`.
 pub fn discover_socket_path(
     kanso_socket: Option<&str>,
     xdg_runtime_dir: Option<&Path>,
@@ -52,34 +109,48 @@ pub fn discover_socket_path(
         return PathBuf::from(explicit);
     }
 
-    let runtime_dir = xdg_runtime_dir
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(env::temp_dir);
+    let fallback_dir = fallback_runtime_dir();
+    let runtime_dir = match xdg_runtime_dir.filter(|p| !p.as_os_str().is_empty()) {
+        Some(dir) => {
+            if fs::symlink_metadata(dir).is_ok() && !is_secure_runtime_dir(dir) {
+                fallback_dir
+            } else {
+                dir.to_path_buf()
+            }
+        }
+        None => fallback_dir,
+    };
 
     let display = wayland_display
-        .filter(|s| !s.trim().is_empty())
+        .filter(|s| {
+            !s.trim().is_empty() && !s.contains('/') && !s.contains('\\') && !s.contains('\0')
+        })
         .unwrap_or("wayland-0");
 
     let primary = runtime_dir.join(format!("kanso-{display}.sock"));
-    if primary.exists() {
-        return primary;
-    }
-
-    if let Ok(entries) = fs::read_dir(&runtime_dir) {
-        let mut candidates = Vec::new();
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue;
-            };
-            if name_str.starts_with("kanso-") && name_str.ends_with(".sock") {
-                candidates.push(entry.path());
-            }
+    if is_secure_runtime_dir(&runtime_dir) {
+        if is_safe_socket_entry(&primary) {
+            return primary;
         }
-        candidates.sort();
-        if let Some(found) = candidates.into_iter().next() {
-            return found;
+
+        if let Ok(entries) = fs::read_dir(&runtime_dir) {
+            let mut candidates = Vec::new();
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                if name_str.starts_with("kanso-") && name_str.ends_with(".sock") {
+                    let path = entry.path();
+                    if is_safe_socket_entry(&path) {
+                        candidates.push(path);
+                    }
+                }
+            }
+            candidates.sort();
+            if let Some(found) = candidates.into_iter().next() {
+                return found;
+            }
         }
     }
 

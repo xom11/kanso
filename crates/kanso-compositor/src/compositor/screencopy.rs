@@ -46,8 +46,16 @@ pub trait ScreencopyHandler: Sized + 'static {
 }
 
 /// Global user data for `zwlr_screencopy_manager_v1`.
-#[derive(Debug, Default)]
-pub struct ScreencopyGlobalData;
+pub struct ScreencopyGlobalData {
+    filter: Box<dyn for<'c> Fn(&'c Client) -> bool + Send + Sync>,
+}
+
+impl std::fmt::Debug for ScreencopyGlobalData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScreencopyGlobalData")
+            .finish_non_exhaustive()
+    }
+}
 
 /// User data attached to each `zwlr_screencopy_manager_v1` bound instance.
 #[derive(Debug, Default)]
@@ -105,6 +113,7 @@ pub struct ScreencopyManagerState {
 }
 
 impl ScreencopyManagerState {
+    #[allow(dead_code)]
     pub fn new<D>(dh: &DisplayHandle) -> Self
     where
         D: GlobalDispatch<ZwlrScreencopyManagerV1, ScreencopyGlobalData>
@@ -112,8 +121,23 @@ impl ScreencopyManagerState {
             + Dispatch<ZwlrScreencopyFrameV1, ScreencopyFrameUserData>
             + ScreencopyHandler,
     {
-        let global = dh
-            .create_global::<D, ZwlrScreencopyManagerV1, _>(MANAGER_VERSION, ScreencopyGlobalData);
+        Self::new_with_filter::<D, _>(dh, |_| true)
+    }
+
+    pub fn new_with_filter<D, F>(dh: &DisplayHandle, filter: F) -> Self
+    where
+        D: GlobalDispatch<ZwlrScreencopyManagerV1, ScreencopyGlobalData>
+            + Dispatch<ZwlrScreencopyManagerV1, ScreencopyManagerUserData>
+            + Dispatch<ZwlrScreencopyFrameV1, ScreencopyFrameUserData>
+            + ScreencopyHandler,
+        F: for<'c> Fn(&'c Client) -> bool + Send + Sync + 'static,
+    {
+        let global = dh.create_global::<D, ZwlrScreencopyManagerV1, _>(
+            MANAGER_VERSION,
+            ScreencopyGlobalData {
+                filter: Box::new(filter),
+            },
+        );
         Self {
             global,
             pending: Vec::new(),
@@ -626,7 +650,7 @@ pub fn fulfill_screencopy_frames_with_cache<R, Target>(
         return;
     };
 
-    if !output_active || mode.size.w <= 0 || mode.size.h <= 0 {
+    if locked || !output_active || mode.size.w <= 0 || mode.size.h <= 0 {
         for req in alive_frames {
             fail_frame(&req.frame);
         }
@@ -868,6 +892,10 @@ where
         data_init: &mut DataInit<'_, D>,
     ) {
         data_init.init(resource, ScreencopyManagerUserData);
+    }
+
+    fn can_view(&self, client: &Client) -> bool {
+        (self.filter)(client)
     }
 }
 

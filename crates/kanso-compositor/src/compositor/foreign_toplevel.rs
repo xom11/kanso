@@ -38,8 +38,16 @@ struct TrackedToplevel {
 }
 
 /// Global user data for `zwlr_foreign_toplevel_manager_v1`.
-#[derive(Debug, Default)]
-pub struct WlrForeignToplevelGlobalData;
+pub struct WlrForeignToplevelGlobalData {
+    filter: Box<dyn for<'c> Fn(&'c Client) -> bool + Send + Sync>,
+}
+
+impl std::fmt::Debug for WlrForeignToplevelGlobalData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WlrForeignToplevelGlobalData")
+            .finish_non_exhaustive()
+    }
+}
 
 /// User data attached to each `zwlr_foreign_toplevel_manager_v1` bound instance.
 #[derive(Debug, Default)]
@@ -61,6 +69,7 @@ pub struct WlrForeignToplevelManagerState {
 }
 
 impl WlrForeignToplevelManagerState {
+    #[allow(dead_code)]
     pub fn new<D>(dh: &DisplayHandle) -> Self
     where
         D: GlobalDispatch<ZwlrForeignToplevelManagerV1, WlrForeignToplevelGlobalData>
@@ -68,9 +77,22 @@ impl WlrForeignToplevelManagerState {
             + Dispatch<ZwlrForeignToplevelHandleV1, WlrForeignToplevelHandleUserData>
             + WlrForeignToplevelHandler,
     {
+        Self::new_with_filter::<D, _>(dh, |_| true)
+    }
+
+    pub fn new_with_filter<D, F>(dh: &DisplayHandle, filter: F) -> Self
+    where
+        D: GlobalDispatch<ZwlrForeignToplevelManagerV1, WlrForeignToplevelGlobalData>
+            + Dispatch<ZwlrForeignToplevelManagerV1, WlrForeignToplevelManagerUserData>
+            + Dispatch<ZwlrForeignToplevelHandleV1, WlrForeignToplevelHandleUserData>
+            + WlrForeignToplevelHandler,
+        F: for<'c> Fn(&'c Client) -> bool + Send + Sync + 'static,
+    {
         let global = dh.create_global::<D, ZwlrForeignToplevelManagerV1, _>(
             MANAGER_VERSION,
-            WlrForeignToplevelGlobalData,
+            WlrForeignToplevelGlobalData {
+                filter: Box::new(filter),
+            },
         );
         Self {
             global,
@@ -317,6 +339,10 @@ where
             }
         }
         mgr_state.managers.push(manager);
+    }
+
+    fn can_view(&self, client: &Client) -> bool {
+        (self.filter)(client)
     }
 }
 

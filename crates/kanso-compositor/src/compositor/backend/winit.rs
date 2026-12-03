@@ -355,7 +355,7 @@ fn render_winit_frame(state: &mut KansoState<WinitBackend>) {
         state.backend.backend.buffer_age().unwrap_or(0)
     };
 
-    let locked = state.power.is_locked();
+    let locked = state.is_session_locked();
     let pointer_loc = state.pointer.current_location();
     let out_geo = state
         .space
@@ -369,7 +369,11 @@ fn render_winit_frame(state: &mut KansoState<WinitBackend>) {
     let wm = &state.wm;
     let windows = &state.windows;
     let cursor_status = &state.cursor_status;
-    let dnd_icon = state.dnd_icon.as_ref();
+    let dnd_icon = if locked {
+        None
+    } else {
+        state.dnd_icon.as_ref()
+    };
     let screencopy_state = &mut state.screencopy_state;
     let backend_wrap = &mut state.backend;
     let winit_gfx = &mut backend_wrap.backend;
@@ -448,7 +452,7 @@ fn process_winit_screencopy(state: &mut KansoState<WinitBackend>) {
         }
     }
 
-    let locked = state.power.is_locked();
+    let locked = state.is_session_locked();
     let pointer_loc = state.pointer.current_location();
     let now: Duration = state.clock.now().into();
 
@@ -457,17 +461,22 @@ fn process_winit_screencopy(state: &mut KansoState<WinitBackend>) {
         if frames.is_empty() {
             continue;
         }
-        let output_active = state
-            .outputs
-            .iter()
-            .any(|mo| mo.output == output && mo.enabled && mo.dpms_on);
+        let output_active = !locked
+            && state
+                .outputs
+                .iter()
+                .any(|mo| mo.output == output && mo.enabled && mo.dpms_on);
 
         let outputs = &state.outputs;
         let space = &state.space;
         let wm = &state.wm;
         let windows = &state.windows;
         let cursor_status = &state.cursor_status;
-        let dnd_icon = state.dnd_icon.as_ref();
+        let dnd_icon = if locked {
+            None
+        } else {
+            state.dnd_icon.as_ref()
+        };
         let cursor_theme = &state.config.config.general.cursor_theme;
         let cursor_size = state.config.config.general.cursor_size;
         let backend_wrap = &mut state.backend;

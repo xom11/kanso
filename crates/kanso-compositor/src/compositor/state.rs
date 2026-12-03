@@ -70,19 +70,23 @@ use smithay::wayland::pointer_gestures::PointerGesturesState;
 use smithay::wayland::presentation::PresentationState;
 use smithay::wayland::relative_pointer::RelativePointerManagerState;
 use smithay::wayland::seat::WaylandFocus;
+use smithay::wayland::security_context::{
+    SecurityContext, SecurityContextHandler, SecurityContextListenerSource, SecurityContextState,
+};
 use smithay::wayland::selection::data_device::{
-    set_data_device_focus, DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler,
+    clear_data_device_selection, set_data_device_focus, DataDeviceHandler, DataDeviceState,
+    WaylandDndGrabHandler,
 };
 use smithay::wayland::selection::ext_data_control::{
     DataControlHandler as ExtDataControlHandler, DataControlState as ExtDataControlState,
 };
 use smithay::wayland::selection::primary_selection::{
-    set_primary_focus, PrimarySelectionHandler, PrimarySelectionState,
+    clear_primary_selection, set_primary_focus, PrimarySelectionHandler, PrimarySelectionState,
 };
 use smithay::wayland::selection::wlr_data_control::{
     DataControlHandler as WlrDataControlHandler, DataControlState as WlrDataControlState,
 };
-use smithay::wayland::selection::SelectionHandler;
+use smithay::wayland::selection::{SelectionHandler, SelectionSource, SelectionTarget};
 use smithay::wayland::session_lock::{
     LockSurface, SessionLockHandler, SessionLockManagerState, SessionLocker,
 };
@@ -129,6 +133,42 @@ use super::xwayland::XwaylandSupervisor;
 #[derive(Debug, Default)]
 pub struct ClientState {
     pub compositor_state: CompositorClientState,
+    pub security_context: Option<SecurityContext>,
+    pub is_xwayland: bool,
+}
+
+impl ClientState {
+    /// Create client state for a sandboxed client connected through `wp_security_context_v1`.
+    pub fn sandboxed(security_context: SecurityContext) -> Self {
+        Self {
+            compositor_state: CompositorClientState::default(),
+            security_context: Some(security_context),
+            is_xwayland: false,
+        }
+    }
+
+    /// Create client state for the Xwayland bridge client.
+    #[allow(dead_code)]
+    pub fn xwayland() -> Self {
+        Self {
+            compositor_state: CompositorClientState::default(),
+            security_context: None,
+            is_xwayland: true,
+        }
+    }
+
+    /// Returns `true` if this client belongs to a sandboxed or Xwayland security boundary.
+    pub fn is_restricted(&self) -> bool {
+        self.security_context.is_some() || self.is_xwayland
+    }
+}
+
+/// Global visibility filter restricting privileged protocols to unsandboxed host clients.
+pub fn client_is_unrestricted(client: &Client) -> bool {
+    client
+        .get_data::<ClientState>()
+        .map(|d| !d.is_restricted())
+        .unwrap_or(false)
 }
 
 impl ClientData for ClientState {
@@ -233,6 +273,7 @@ pub struct KansoState<B: BackendOps + 'static> {
     pub foreign_toplevel_list_state: ForeignToplevelListState,
     pub wlr_foreign_toplevel_state: WlrForeignToplevelManagerState,
     pub screencopy_state: ScreencopyManagerState,
+    pub security_context_state: SecurityContextState,
     pub presentation_state: PresentationState,
     pub single_pixel_buffer_state: SinglePixelBufferState,
     pub fixes_state: FixesState,
@@ -304,18 +345,26 @@ impl<B: BackendOps + 'static> KansoState<B> {
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&dh);
         let data_device_state = DataDeviceState::new::<Self>(&dh);
         let primary_selection_state = PrimarySelectionState::new::<Self>(&dh);
-        let wlr_data_control_state =
-            WlrDataControlState::new::<Self, _>(&dh, Some(&primary_selection_state), |_| true);
-        let ext_data_control_state =
-            ExtDataControlState::new::<Self, _>(&dh, Some(&primary_selection_state), |_| true);
+        let wlr_data_control_state = WlrDataControlState::new::<Self, _>(
+            &dh,
+            Some(&primary_selection_state),
+            client_is_unrestricted,
+        );
+        let ext_data_control_state = ExtDataControlState::new::<Self, _>(
+            &dh,
+            Some(&primary_selection_state),
+            client_is_unrestricted,
+        );
         let xdg_shell_state = XdgShellState::new::<Self>(&dh);
         let xdg_decoration_state = XdgDecorationState::new::<Self>(&dh);
-        let layer_shell_state = WlrLayerShellState::new::<Self>(&dh);
+        let layer_shell_state =
+            WlrLayerShellState::new_with_filter::<Self, _>(&dh, client_is_unrestricted);
         let fractional_scale_manager_state = FractionalScaleManagerState::new::<Self>(&dh);
         let viewporter_state = ViewporterState::new::<Self>(&dh);
         let cursor_shape_manager_state = CursorShapeManagerState::new::<Self>(&dh);
         let xdg_activation_state = XdgActivationState::new::<Self>(&dh);
-        let session_lock_state = SessionLockManagerState::new::<Self, _>(&dh, |_| true);
+        let session_lock_state =
+            SessionLockManagerState::new::<Self, _>(&dh, client_is_unrestricted);
         let idle_notifier_state = IdleNotifierState::new(&dh, loop_handle.clone());
         let idle_inhibit_state = IdleInhibitManagerState::new::<Self>(&dh);
         let pointer_constraints_state = PointerConstraintsState::new::<Self>(&dh);
@@ -323,11 +372,18 @@ impl<B: BackendOps + 'static> KansoState<B> {
         let relative_pointer_state = RelativePointerManagerState::new::<Self>(&dh);
         let keyboard_shortcuts_inhibit_state = KeyboardShortcutsInhibitState::new::<Self>(&dh);
         let text_input_state = TextInputManagerState::new::<Self>(&dh);
-        let input_method_state = InputMethodManagerState::new::<Self, _>(&dh, |_| true);
-        let virtual_keyboard_state = VirtualKeyboardManagerState::new::<Self, _>(&dh, |_| true);
-        let foreign_toplevel_list_state = ForeignToplevelListState::new::<Self>(&dh);
-        let wlr_foreign_toplevel_state = WlrForeignToplevelManagerState::new::<Self>(&dh);
-        let screencopy_state = ScreencopyManagerState::new::<Self>(&dh);
+        let input_method_state =
+            InputMethodManagerState::new::<Self, _>(&dh, client_is_unrestricted);
+        let virtual_keyboard_state =
+            VirtualKeyboardManagerState::new::<Self, _>(&dh, client_is_unrestricted);
+        let foreign_toplevel_list_state =
+            ForeignToplevelListState::new_with_filter::<Self>(&dh, client_is_unrestricted);
+        let wlr_foreign_toplevel_state =
+            WlrForeignToplevelManagerState::new_with_filter::<Self, _>(&dh, client_is_unrestricted);
+        let screencopy_state =
+            ScreencopyManagerState::new_with_filter::<Self, _>(&dh, client_is_unrestricted);
+        let security_context_state =
+            SecurityContextState::new::<Self, _>(&dh, client_is_unrestricted);
         let presentation_state = PresentationState::new::<Self>(&dh, clock.id() as u32);
         let single_pixel_buffer_state = SinglePixelBufferState::new::<Self>(&dh);
         let fixes_state = FixesState::new::<Self>(&dh);
@@ -483,6 +539,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
             foreign_toplevel_list_state,
             wlr_foreign_toplevel_state,
             screencopy_state,
+            security_context_state,
             presentation_state,
             single_pixel_buffer_state,
             fixes_state,
@@ -520,6 +577,23 @@ impl<B: BackendOps + 'static> KansoState<B> {
             || self.outputs.iter().any(|o| o.lock_surface.is_some())
     }
 
+    /// Returns `true` when the session is locked or a session-lock transition is active.
+    pub fn is_session_locked(&self) -> bool {
+        self.session_lock_active() || self.power.is_locked()
+    }
+
+    fn is_lock_surface(&self, surface: &WlSurface) -> bool {
+        let mut root = surface.clone();
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+        self.outputs.iter().any(|o| {
+            o.lock_surface
+                .as_ref()
+                .is_some_and(|ls| ls.wl_surface() == &root)
+        })
+    }
+
     /// Trigger session locking using the configured `[idle].lock_cmd` and optional fade command.
     pub fn lock_session(&mut self, skip_fade: bool) {
         self.execute_power_actions(&[PowerAction::StartLock { skip_fade }]);
@@ -527,7 +601,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
 
     /// Resolve launcher candidates and focus/spawn/notify per `LaunchOutcome`.
     pub fn launch_app_candidates(&mut self, candidates: &[String], launch_mode: LaunchMode) {
-        if self.power.is_locked() {
+        if self.is_session_locked() {
             return;
         }
         let env = self.spawn_env();
@@ -880,14 +954,20 @@ impl<B: BackendOps + 'static> KansoState<B> {
     }
 
     pub fn fail_inactive_screencopy_frames(&mut self) {
+        let locked = self.is_session_locked();
         let inactive: Vec<Output> = self
             .outputs
             .iter()
-            .filter(|mo| !mo.enabled || !mo.dpms_on)
+            .filter(|mo| locked || !mo.enabled || !mo.dpms_on)
             .map(|mo| mo.output.clone())
             .collect();
         for output in inactive {
             self.screencopy_state.fail_output_frames(&output);
+        }
+        if locked {
+            for output in self.screencopy_state.pending_outputs() {
+                self.screencopy_state.fail_output_frames(&output);
+            }
         }
     }
 
@@ -994,7 +1074,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
             };
 
             let visible = !wm_state.minimized && wm_state.workspace == active_ws;
-            let activated = focused_id == Some(*id);
+            let activated = !self.is_session_locked() && focused_id == Some(*id);
 
             managed.window.set_activated(activated);
             managed.toplevel.with_pending_state(|s| {
@@ -1071,7 +1151,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
 
         // Synchronize keyboard focus (lock surface > exclusive layer > focused window).
         let serial = SERIAL_COUNTER.next_serial();
-        let desired_focus = if self.power.is_locked() {
+        let desired_focus = if self.is_session_locked() {
             self.outputs
                 .iter()
                 .find_map(|o| o.lock_surface.as_ref())
@@ -1095,7 +1175,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
             }
         }
 
-        if self.last_focused_window != focused_id {
+        if !self.is_session_locked() && self.last_focused_window != focused_id {
             self.last_focused_window = focused_id;
             let (app_id, title) = focused_id
                 .and_then(|id| self.wm.window(id))
@@ -1114,20 +1194,10 @@ impl<B: BackendOps + 'static> KansoState<B> {
 
     /// Handle a single decoded IPC [`Request`].
     pub fn handle_ipc_request(&mut self, client_id: u64, req: Request) -> Response {
-        if self.power.is_locked()
+        if self.is_session_locked()
             && !matches!(
                 req,
-                Request::GetVersion
-                    | Request::GetStatus
-                    | Request::GetOutputs
-                    | Request::GetWindows
-                    | Request::GetWorkspaces
-                    | Request::GetFocusedWindow
-                    | Request::Subscribe
-                    | Request::SetCaffeine { .. }
-                    | Request::SetDpms { .. }
-                    | Request::SetOutputMode { .. }
-                    | Request::Lock { .. }
+                Request::GetVersion | Request::GetStatus | Request::Quit
             )
         {
             return Response::Error {
@@ -1376,17 +1446,24 @@ impl<B: BackendOps + 'static> KansoState<B> {
             return;
         }
 
-        let is_xwayland = self
+        let client = self.display_handle.get_client(surface_id.clone()).ok();
+        let client_xwayland = client
+            .as_ref()
+            .and_then(|c| c.get_data::<ClientState>())
+            .is_some_and(|d| d.is_xwayland);
+        let pid_xwayland = self
             .xwayland
             .as_ref()
             .and_then(XwaylandSupervisor::pid)
             .is_some_and(|xw_pid| {
-                self.display_handle
-                    .get_client(surface_id.clone())
-                    .ok()
-                    .and_then(|client| client.get_credentials(&self.display_handle).ok())
+                client
+                    .as_ref()
+                    .and_then(|c| c.get_credentials(&self.display_handle).ok())
                     .is_some_and(|creds| u32::try_from(creds.pid).ok() == Some(xw_pid))
             });
+        let is_xwayland = client_xwayland || pid_xwayland;
+        let locked = self.is_session_locked();
+        let prev_focused = locked.then(|| self.wm.focused_window()).flatten();
 
         let (app_id, title) = read_toplevel_metadata(toplevel.wl_surface());
         let output = self.primary_enabled_output();
@@ -1448,17 +1525,24 @@ impl<B: BackendOps + 'static> KansoState<B> {
         if initial_minimize {
             let _ = self.wm.set_minimized(id, true);
         }
+        if locked && self.wm.focused_window() == Some(id) {
+            if let Some(prev_id) = prev_focused {
+                let _ = self.wm.focus_window(prev_id);
+            }
+        }
 
         if let Some(wm_state) = self.wm.window(id).cloned() {
             let target_out = self.output_by_name(wm_state.output.as_str()).or(output);
             self.wlr_foreign_toplevel_state.add_toplevel::<Self>(
                 &wm_state,
                 target_out.as_ref(),
-                self.wm.focused_window() == Some(id),
+                !locked && self.wm.focused_window() == Some(id),
             );
-            let info = self.window_info(&wm_state);
-            self.ipc
-                .broadcast_event(&Event::WindowOpened { window: info });
+            if !locked {
+                let info = self.window_info(&wm_state);
+                self.ipc
+                    .broadcast_event(&Event::WindowOpened { window: info });
+            }
         }
 
         self.sync_wm_to_wayland();
@@ -1480,8 +1564,10 @@ impl<B: BackendOps + 'static> KansoState<B> {
         self.wlr_foreign_toplevel_state.remove_toplevel(win_id);
         let _ = self.wm.remove_window(win_id);
 
-        self.ipc
-            .broadcast_event(&Event::WindowClosed { id: win_id.0 });
+        if !self.is_session_locked() {
+            self.ipc
+                .broadcast_event(&Event::WindowClosed { id: win_id.0 });
+        }
 
         if keep_pending {
             self.pending_toplevels.insert(
@@ -1660,9 +1746,12 @@ impl<B: BackendOps + 'static> CompositorHandler for KansoState<B> {
                 } else {
                     None
                 };
+                let initial_activated = !self.is_session_locked();
                 toplevel.with_pending_state(|s| {
                     s.decoration_mode = Some(dec_mode);
-                    s.states.set(xdg_toplevel::State::Activated);
+                    if initial_activated {
+                        s.states.set(xdg_toplevel::State::Activated);
+                    }
                     if let Some((state_flag, rect)) = initial_size_and_state {
                         s.states.set(state_flag);
                         let w = (rect.width.round() as i32).max(1);
@@ -1799,6 +1888,16 @@ impl<B: BackendOps + 'static> SeatHandler for KansoState<B> {
 
     fn focus_changed(&mut self, seat: &Seat<Self>, target: Option<&FocusTarget>) {
         let dh = &self.display_handle;
+        let is_lock_target = target.is_some_and(|t| self.is_lock_surface(&t.0));
+        if self.is_session_locked() || is_lock_target {
+            set_data_device_focus(dh, seat, None);
+            set_primary_focus(dh, seat, None);
+            let text_input = seat.text_input();
+            text_input.leave();
+            text_input.set_focus(None);
+            return;
+        }
+
         let focus = target.and_then(|t| dh.get_client(t.0.id()).ok());
         set_data_device_focus(dh, seat, focus.clone());
         set_primary_focus(dh, seat, focus);
@@ -1833,6 +1932,43 @@ impl<B: BackendOps + 'static> TabletSeatHandler for KansoState<B> {
 
 impl<B: BackendOps + 'static> SelectionHandler for KansoState<B> {
     type SelectionUserData = ();
+
+    fn new_selection(
+        &mut self,
+        ty: SelectionTarget,
+        source: Option<SelectionSource>,
+        seat: Seat<Self>,
+    ) {
+        if self.is_session_locked() && source.is_some() {
+            let dh = self.display_handle.clone();
+            set_data_device_focus(&dh, &seat, None);
+            set_primary_focus(&dh, &seat, None);
+            // Smithay applies the client source right after `new_selection` returns, so defer
+            // clearing lock-time selection changes onto the next event-loop idle callback.
+            self.handle.insert_idle(move |state| {
+                if state.is_session_locked() {
+                    match ty {
+                        SelectionTarget::Clipboard => {
+                            clear_data_device_selection(&state.display_handle, &seat);
+                        }
+                        SelectionTarget::Primary => {
+                            clear_primary_selection(&state.display_handle, &seat);
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    fn send_selection(
+        &mut self,
+        _ty: SelectionTarget,
+        _mime_type: String,
+        _fd: std::os::unix::io::OwnedFd,
+        _seat: Seat<Self>,
+        _user_data: &Self::SelectionUserData,
+    ) {
+    }
 }
 
 impl<B: BackendOps + 'static> DataDeviceHandler for KansoState<B> {
@@ -1850,6 +1986,10 @@ impl<B: BackendOps + 'static> WaylandDndGrabHandler for KansoState<B> {
         serial: Serial,
         type_: smithay::input::dnd::GrabType,
     ) {
+        if self.is_session_locked() {
+            self.dnd_icon = None;
+            return;
+        }
         self.dnd_icon = icon.map(|surface| DndIcon {
             surface,
             offset: (0, 0).into(),
@@ -1968,6 +2108,9 @@ impl<B: BackendOps + 'static> XdgShellHandler for KansoState<B> {
     }
 
     fn grab(&mut self, surface: PopupSurface, seat: wl_seat::WlSeat, serial: Serial) {
+        if self.is_session_locked() {
+            return;
+        }
         let Some(seat) = Seat::<Self>::from_resource(&seat) else {
             return;
         };
@@ -2004,6 +2147,9 @@ impl<B: BackendOps + 'static> XdgShellHandler for KansoState<B> {
     }
 
     fn move_request(&mut self, surface: ToplevelSurface, seat: wl_seat::WlSeat, serial: Serial) {
+        if self.is_session_locked() {
+            return;
+        }
         let Some(seat) = Seat::<Self>::from_resource(&seat) else {
             return;
         };
@@ -2033,6 +2179,9 @@ impl<B: BackendOps + 'static> XdgShellHandler for KansoState<B> {
         serial: Serial,
         edges: xdg_toplevel::ResizeEdge,
     ) {
+        if self.is_session_locked() {
+            return;
+        }
         let Some(seat) = Seat::<Self>::from_resource(&seat) else {
             return;
         };
@@ -2353,7 +2502,7 @@ impl<B: BackendOps + 'static> XdgActivationHandler for KansoState<B> {
     }
 
     fn token_created(&mut self, _token: XdgActivationToken, data: XdgActivationTokenData) -> bool {
-        if self.power.is_locked() {
+        if self.is_session_locked() {
             return false;
         }
         let Some((serial, seat_res)) = data.serial else {
@@ -2380,7 +2529,7 @@ impl<B: BackendOps + 'static> XdgActivationHandler for KansoState<B> {
         token_data: XdgActivationTokenData,
         surface: WlSurface,
     ) {
-        if self.power.is_locked() {
+        if self.is_session_locked() {
             return;
         }
         if token_data.timestamp.elapsed().as_secs() < 10 {
@@ -2405,20 +2554,51 @@ impl<B: BackendOps + 'static> SessionLockHandler for KansoState<B> {
     }
 
     fn lock(&mut self, confirmation: SessionLocker) {
-        if self.power.is_locked() {
+        if self.is_session_locked() {
             debug!("rejecting competing session lock request while already locked");
             drop(confirmation);
             return;
         }
+        self.fail_inactive_screencopy_frames();
+        for output in self.screencopy_state.pending_outputs() {
+            self.screencopy_state.fail_output_frames(&output);
+        }
+        self.dnd_icon = None;
+        self.cursor_position_hint = None;
         if let Some(kb) = self.seat.get_keyboard() {
             kb.unset_grab(self);
         }
+        let serial = SERIAL_COUNTER.next_serial();
+        let now = InputTime::now();
         let pointer = self.pointer.clone();
-        pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), InputTime::now());
+        pointer.unset_grab(self, serial, now);
+        let loc = pointer.current_location();
+        pointer.motion(
+            self,
+            None,
+            &smithay::input::pointer::MotionEvent {
+                location: loc,
+                serial,
+                time: now,
+            },
+        );
+        pointer.frame(self);
+        if let Some(touch) = self.seat.get_touch() {
+            touch.unset_grab(self);
+            touch.cancel(self);
+        }
+        let text_input = self.seat.text_input();
+        text_input.leave();
+        text_input.set_focus(None);
+        let dh = self.display_handle.clone();
+        let seat = self.seat.clone();
+        set_data_device_focus(&dh, &seat, None);
+        set_primary_focus(&dh, &seat, None);
         self.keybind_tracker.reset();
         self.ensure_physical_keymap_active();
         confirmation.lock();
         self.handle_power_event(PowerEvent::SessionLocked);
+        self.fail_inactive_screencopy_frames();
         self.sync_wm_to_wayland();
     }
 
@@ -2482,6 +2662,9 @@ impl<B: BackendOps + 'static> IdleInhibitHandler for KansoState<B> {
 
 impl<B: BackendOps + 'static> PointerConstraintsHandler for KansoState<B> {
     fn new_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>) {
+        if self.is_session_locked() {
+            return;
+        }
         let Some(focus) = pointer.current_focus() else {
             return;
         };
@@ -2535,6 +2718,9 @@ impl<B: BackendOps + 'static> KeyboardShortcutsInhibitHandler for KansoState<B> 
     }
 
     fn new_inhibitor(&mut self, inhibitor: KeyboardShortcutsInhibitor) {
+        if self.is_session_locked() {
+            return;
+        }
         inhibitor.activate();
     }
 }
@@ -2611,7 +2797,7 @@ impl<B: BackendOps + 'static> WlrForeignToplevelHandler for KansoState<B> {
     }
 
     fn wlr_activate_window(&mut self, id: WindowId) {
-        if self.power.is_locked() {
+        if self.is_session_locked() {
             return;
         }
         let prev_ws = self.wm.active_workspace().get();
@@ -2622,14 +2808,14 @@ impl<B: BackendOps + 'static> WlrForeignToplevelHandler for KansoState<B> {
     }
 
     fn wlr_close_window(&mut self, id: WindowId) {
-        if self.power.is_locked() {
+        if self.is_session_locked() {
             return;
         }
         self.close_window(id);
     }
 
     fn wlr_set_maximized(&mut self, id: WindowId, maximized: bool) {
-        if self.power.is_locked() {
+        if self.is_session_locked() {
             return;
         }
         let current = self.wm.window(id).map(|w| w.maximized);
@@ -2639,14 +2825,14 @@ impl<B: BackendOps + 'static> WlrForeignToplevelHandler for KansoState<B> {
     }
 
     fn wlr_set_minimized(&mut self, id: WindowId, minimized: bool) {
-        if self.power.is_locked() {
+        if self.is_session_locked() {
             return;
         }
         self.set_window_minimized(id, minimized);
     }
 
     fn wlr_set_fullscreen(&mut self, id: WindowId, fullscreen: bool, output: Option<Output>) {
-        if self.power.is_locked() {
+        if self.is_session_locked() {
             return;
         }
         let current = self.wm.window(id).map(|w| w.fullscreen);
@@ -2662,13 +2848,33 @@ impl<B: BackendOps + 'static> ScreencopyHandler for KansoState<B> {
     }
 
     fn screencopy_output_is_active(&self, output: &Output) -> bool {
+        if self.is_session_locked() {
+            return false;
+        }
         self.outputs.iter().any(|mo| {
             &mo.output == output && mo.enabled && mo.dpms_on && mo.output.current_mode().is_some()
         })
     }
 
     fn screencopy_frame_queued(&mut self, _output: &Output) {
+        if self.is_session_locked() {
+            self.fail_inactive_screencopy_frames();
+            return;
+        }
         self.backend.request_redraw();
+    }
+}
+
+impl<B: BackendOps + 'static> SecurityContextHandler for KansoState<B> {
+    fn context_created(&mut self, source: SecurityContextListenerSource, context: SecurityContext) {
+        if let Err(err) = self.handle.insert_source(source, move |stream, _, state| {
+            let client_state = Arc::new(ClientState::sandboxed(context.clone()));
+            if let Err(err) = state.display_handle.insert_client(stream, client_state) {
+                warn!(error = %err, "failed inserting sandboxed Wayland client");
+            }
+        }) {
+            warn!(error = %err, "failed registering security context listener source");
+        }
     }
 }
 

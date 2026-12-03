@@ -31,6 +31,7 @@ calloop.workspace = true
 calloop-wayland-source.workspace = true
 directories.workspace = true
 input.workspace = true
+libc.workspace = true
 libdisplay-info.workspace = true
 nix.workspace = true
 notify.workspace = true

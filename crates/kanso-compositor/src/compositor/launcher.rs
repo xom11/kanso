@@ -216,7 +216,7 @@ impl AppLauncher {
         }
 
         if let Some(tmpl) = template {
-            let expanded = tmpl.replace("{app}", first_candidate);
+            let expanded = format_app_command_template(tmpl, first_candidate);
             info!(app = %first_candidate, "launching candidate via command_template");
             spawn_shell(&expanded, env);
             self.pending_confirm = None;
@@ -381,17 +381,57 @@ fn extract_browser_pwa_id(app_id_lower: &str) -> Option<&str> {
     None
 }
 
+fn validate_spawn_target(
+    prog: &str,
+    working_dir: Option<&std::path::Path>,
+) -> Result<OsString, &'static str> {
+    if let Some(wd) = working_dir {
+        if !wd.is_absolute() {
+            return Err("refusing relative desktop entry Path=");
+        }
+    }
+
+    let trimmed = prog.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err("refusing unsafe desktop entry executable name");
+    }
+
+    if trimmed.starts_with("~/") {
+        let expanded = expand_tilde(trimmed);
+        if !expanded.is_absolute() {
+            return Err("refusing non-absolute expanded home executable path");
+        }
+        return Ok(expanded.into_os_string());
+    }
+
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        let path = std::path::Path::new(trimmed);
+        if !path.is_absolute() {
+            return Err("refusing relative executable path in desktop entry");
+        }
+        return Ok(OsString::from(trimmed));
+    }
+
+    Ok(OsString::from(trimmed))
+}
+
 fn spawn_resolved_app(resolved: &ResolvedApp, env: &SpawnEnv) {
     let Some((prog, args)) = resolved.argv.split_first() else {
         warn!(app = %resolved.name, "ignoring desktop entry with empty argv");
         return;
     };
 
-    let expanded = expand_tilde(prog);
-    let program: OsString = if prog.starts_with("~/") || prog == "~" {
-        expanded.into_os_string()
-    } else {
-        OsString::from(prog)
+    let program = match validate_spawn_target(prog, resolved.working_dir.as_deref()) {
+        Ok(program) => program,
+        Err(reason) => {
+            warn!(app = %resolved.name, program = %prog, %reason, "rejected unsafe launch target");
+            return;
+        }
     };
 
     let mut cmd = Command::new(program);
@@ -457,6 +497,11 @@ fn send_confirm_notification(
 
 fn posix_single_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+/// Expand `{app}` using POSIX single-quoting for an external launcher command template.
+pub fn format_app_command_template(template: &str, app: &str) -> String {
+    template.replace("{app}", &posix_single_quote(app))
 }
 
 /// Expand `{flag}` and `{chain}` placeholders for an external launcher command template.
@@ -855,5 +900,24 @@ mod tests {
                 app_name: "kitty".to_string(),
             }
         );
+    }
+
+    #[test]
+    fn app_command_template_quotes_shell_injection_and_rejects_relative_targets() {
+        assert_eq!(
+            format_app_command_template("launch-app {app}", "foo'; touch /tmp/pwn; #$(id)",),
+            "launch-app 'foo'\\''; touch /tmp/pwn; #$(id)'"
+        );
+
+        assert!(validate_spawn_target("kitty", Some(Path::new("/tmp"))).is_ok());
+        assert!(validate_spawn_target("/usr/bin/kitty", None).is_ok());
+        assert!(validate_spawn_target("~/bin/tool", None).is_ok());
+
+        assert!(validate_spawn_target("./evil", Some(Path::new("/tmp"))).is_err());
+        assert!(validate_spawn_target("../evil", None).is_err());
+        assert!(validate_spawn_target("sub/evil", None).is_err());
+        assert!(validate_spawn_target("-evil", None).is_err());
+        assert!(validate_spawn_target("kitty", Some(Path::new("relative/dir"))).is_err());
+        assert!(validate_spawn_target("kitty", Some(Path::new("."))).is_err());
     }
 }

@@ -13,4 +13,4 @@ pub use protocol::{
     decode_line, encode_line, read_bounded_line, Event, OutputInfo, Request, Response, WindowInfo,
     WorkspaceInfo, MAX_MESSAGE_BYTES, PROTOCOL_VERSION,
 };
-pub use socket::{default_socket_path, discover_socket_path, IpcError};
+pub use socket::{default_socket_path, discover_socket_path, fallback_runtime_dir, IpcError};

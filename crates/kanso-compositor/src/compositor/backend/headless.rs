@@ -219,7 +219,12 @@ fn process_headless_screencopy(state: &mut KansoState<HeadlessBackend>) {
         }
     }
 
-    let locked = state.power.is_locked();
+    let locked = state.is_session_locked();
+    let dnd_icon = if locked {
+        None
+    } else {
+        state.dnd_icon.as_ref()
+    };
     let pointer_loc = state.pointer.current_location();
     let now: Duration = state.clock.now().into();
 
@@ -228,10 +233,11 @@ fn process_headless_screencopy(state: &mut KansoState<HeadlessBackend>) {
         if frames.is_empty() {
             continue;
         }
-        let output_active = state
-            .outputs
-            .iter()
-            .any(|mo| mo.output == output && mo.enabled && mo.dpms_on);
+        let output_active = !locked
+            && state
+                .outputs
+                .iter()
+                .any(|mo| mo.output == output && mo.enabled && mo.dpms_on);
         fulfill_screencopy_frames_with_cache::<PixmanRenderer, pixman::Image<'static, 'static>>(
             &mut state.backend.renderer,
             Fourcc::Argb8888,
@@ -247,7 +253,7 @@ fn process_headless_screencopy(state: &mut KansoState<HeadlessBackend>) {
             &mut state.backend.cursor_cache,
             &state.config.config.general.cursor_theme,
             state.config.config.general.cursor_size,
-            state.dnd_icon.as_ref(),
+            dnd_icon,
             now,
             frames,
         );

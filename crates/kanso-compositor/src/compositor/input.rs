@@ -155,7 +155,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
             }
         }
 
-        if self.power.is_locked() || self.session_lock_active() {
+        if self.is_session_locked() {
             return FilterResult::Forward;
         }
 
@@ -252,7 +252,10 @@ impl<B: BackendOps + 'static> KansoState<B> {
                         })
                         .unwrap_or(false);
 
-                    if super_or_alt_held && (button == BTN_LEFT || button == BTN_RIGHT) {
+                    if !self.is_session_locked()
+                        && super_or_alt_held
+                        && (button == BTN_LEFT || button == BTN_RIGHT)
+                    {
                         if let Some(hit) = self.surface_under(pos) {
                             if let Some(win_id) = hit.window_id {
                                 self.focus_and_raise_window(win_id, serial);
@@ -565,43 +568,45 @@ impl<B: BackendOps + 'static> KansoState<B> {
         let mut locked_or_confined = false;
         let mut confined_location = next_pos;
 
-        if let Some(current_focus) = pointer.current_focus() {
-            if let Some(wl_surf) = current_focus.wl_surface() {
-                let surface_bounds = self.focused_surface_rect(&wl_surf);
-                let focus_origin = self
-                    .surface_under(pointer.current_location())
-                    .filter(|h| h.target.wl_surface().as_deref() == Some(&*wl_surf))
-                    .map(|h| h.surface_loc)
-                    .or_else(|| surface_bounds.map(|r| Point::from((r.x, r.y))))
-                    .unwrap_or_default();
-                with_pointer_constraint(&wl_surf, &pointer, |constraint| {
-                    let Some(c) = constraint else {
-                        return;
-                    };
-                    if !c.is_active() {
-                        c.activate();
-                    }
-                    match &*c {
-                        PointerConstraint::Locked(_) => {
-                            locked_or_confined = true;
+        if !self.is_session_locked() {
+            if let Some(current_focus) = pointer.current_focus() {
+                if let Some(wl_surf) = current_focus.wl_surface() {
+                    let surface_bounds = self.focused_surface_rect(&wl_surf);
+                    let focus_origin = self
+                        .surface_under(pointer.current_location())
+                        .filter(|h| h.target.wl_surface().as_deref() == Some(&*wl_surf))
+                        .map(|h| h.surface_loc)
+                        .or_else(|| surface_bounds.map(|r| Point::from((r.x, r.y))))
+                        .unwrap_or_default();
+                    with_pointer_constraint(&wl_surf, &pointer, |constraint| {
+                        let Some(c) = constraint else {
+                            return;
+                        };
+                        if !c.is_active() {
+                            c.activate();
                         }
-                        PointerConstraint::Confined(confined) => {
-                            if let Some(region) = confined.region() {
-                                let rel = next_pos - focus_origin;
-                                if !region.contains(rel.to_i32_floor()) {
-                                    confined_location = pointer.current_location();
+                        match &*c {
+                            PointerConstraint::Locked(_) => {
+                                locked_or_confined = true;
+                            }
+                            PointerConstraint::Confined(confined) => {
+                                if let Some(region) = confined.region() {
+                                    let rel = next_pos - focus_origin;
+                                    if !region.contains(rel.to_i32_floor()) {
+                                        confined_location = pointer.current_location();
+                                    }
+                                } else if let Some(bounds) = surface_bounds {
+                                    let max_x = (bounds.x + bounds.width - 1.0).max(bounds.x);
+                                    let max_y = (bounds.y + bounds.height - 1.0).max(bounds.y);
+                                    confined_location = Point::from((
+                                        next_pos.x.clamp(bounds.x, max_x),
+                                        next_pos.y.clamp(bounds.y, max_y),
+                                    ));
                                 }
-                            } else if let Some(bounds) = surface_bounds {
-                                let max_x = (bounds.x + bounds.width - 1.0).max(bounds.x);
-                                let max_y = (bounds.y + bounds.height - 1.0).max(bounds.y);
-                                confined_location = Point::from((
-                                    next_pos.x.clamp(bounds.x, max_x),
-                                    next_pos.y.clamp(bounds.y, max_y),
-                                ));
                             }
                         }
-                    }
-                });
+                    });
+                }
             }
         }
 
@@ -696,7 +701,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
             }
             return;
         }
-        if self.power.is_locked() {
+        if self.is_session_locked() {
             if let Some(keyboard) = self.seat.get_keyboard() {
                 keyboard.set_focus(self, Some(hit.target), serial);
             }
@@ -704,7 +709,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
     }
 
     pub fn focus_and_raise_window(&mut self, id: WindowId, _serial: Serial) {
-        if self.power.is_locked() {
+        if self.is_session_locked() {
             return;
         }
         if let Err(err) = self.wm.focus_window(id) {
@@ -744,6 +749,9 @@ impl<B: BackendOps + 'static> KansoState<B> {
         start_data: PointerGrabStartData<Self>,
         serial: Serial,
     ) {
+        if self.is_session_locked() {
+            return;
+        }
         let Some(win_state) = self.wm.window(window_id) else {
             return;
         };
@@ -767,6 +775,9 @@ impl<B: BackendOps + 'static> KansoState<B> {
         start_data: PointerGrabStartData<Self>,
         serial: Serial,
     ) {
+        if self.is_session_locked() {
+            return;
+        }
         let Some(win_state) = self.wm.window(window_id) else {
             return;
         };
@@ -792,6 +803,18 @@ impl<B: BackendOps + 'static> KansoState<B> {
 
 impl<B: BackendOps + 'static> VirtualKeyboardHandler for KansoState<B> {
     fn process_virtual_keyboard_event(&mut self, event: InputEvent<VirtualKeyboardBackend>) {
+        if self.is_session_locked() {
+            if let InputEvent::DeviceRemoved { device } = event {
+                let owner = KeymapOwner::from_virtual_device(&device);
+                if let Some(keyboard) = self.seat.get_keyboard() {
+                    keyboard.release_source(self, device.source());
+                }
+                if self.active_keymap_owner == owner {
+                    self.ensure_physical_keymap_active();
+                }
+            }
+            return;
+        }
         match event {
             InputEvent::DeviceAdded { device } => {
                 let owner = KeymapOwner::from_virtual_device(&device);

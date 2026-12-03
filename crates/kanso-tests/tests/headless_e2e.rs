@@ -8,7 +8,7 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::io::AsFd;
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::OnceLock;
@@ -26,6 +26,12 @@ use wayland_client::protocol::{
     wl_surface,
 };
 use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use wayland_protocols::ext::session_lock::v1::client::{
+    ext_session_lock_manager_v1, ext_session_lock_v1,
+};
+use wayland_protocols::wp::security_context::v1::client::{
+    wp_security_context_manager_v1, wp_security_context_v1,
+};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 use wayland_protocols_wlr::screencopy::v1::client::{
@@ -49,8 +55,11 @@ const REQUIRED_GLOBALS: &[&str] = &[
     "zwp_virtual_keyboard_manager_v1",
     "zwp_pointer_gestures_v1",
     "zwlr_foreign_toplevel_manager_v1",
+    "ext_foreign_toplevel_list_v1",
     "zwlr_data_control_manager_v1",
+    "ext_data_control_manager_v1",
     "zwlr_screencopy_manager_v1",
+    "wp_security_context_manager_v1",
 ];
 
 fn workspace_root() -> PathBuf {
@@ -2281,6 +2290,419 @@ fn headless_native_launcher_focus_cycle_toggle_and_confirm_launch() -> Result<()
     drop(ipc);
     drop(event_queue);
     drop(conn);
+
+    let status = compositor.quit_and_wait()?;
+    assert!(status.success(), "expected clean exit 0, got {status}");
+    Ok(())
+}
+
+struct SecurityContextCreatorState {
+    manager: Option<wp_security_context_manager_v1::WpSecurityContextManagerV1>,
+}
+
+delegate_noop!(
+    SecurityContextCreatorState: ignore wp_security_context_manager_v1::WpSecurityContextManagerV1
+);
+delegate_noop!(SecurityContextCreatorState: ignore wp_security_context_v1::WpSecurityContextV1);
+
+impl Dispatch<wl_registry::WlRegistry, ()> for SecurityContextCreatorState {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            if interface == "wp_security_context_manager_v1" {
+                state.manager = Some(registry.bind(name, version.min(1), qh, ()));
+            }
+        }
+    }
+}
+
+#[test]
+fn headless_security_context_hides_privileged_globals_and_ipc_socket_is_0600() -> Result<()> {
+    let compositor = HeadlessCompositor::spawn(&minimal_headless_config(0))?;
+
+    // Verify IPC socket permissions are strictly 0600 and runtime directory has no group/world perms.
+    let sock_mode = fs::symlink_metadata(&compositor.ipc_socket)?
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        sock_mode, 0o600,
+        "expected IPC socket mode 0600, got {sock_mode:#o}"
+    );
+    let dir_mode = fs::symlink_metadata(compositor.runtime_dir.path())?
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(dir_mode & 0o077, 0);
+
+    // Connect as unrestricted client and create a sandboxed security-context Wayland socket.
+    let conn = compositor.connect_wayland()?;
+    let mut eq: EventQueue<SecurityContextCreatorState> = conn.new_event_queue();
+    let qh = eq.handle();
+    let mut creator = SecurityContextCreatorState { manager: None };
+    let _registry = conn.display().get_registry(&qh, ());
+    eq.roundtrip(&mut creator)?;
+
+    let sec_mgr = creator
+        .manager
+        .as_ref()
+        .context("wp_security_context_manager_v1 missing for unrestricted client")?
+        .clone();
+    let sandbox_sock = compositor.runtime_dir.path().join("sandbox-wayland.sock");
+    let listener = UnixListener::bind(&sandbox_sock)?;
+    let (close_keepalive, close_fd) = UnixStream::pair()?;
+
+    let sec_ctx = sec_mgr.create_listener(listener.as_fd(), close_fd.as_fd(), &qh, ());
+    sec_ctx.set_sandbox_engine("org.flatpak".to_owned());
+    sec_ctx.set_app_id("org.example.Sandboxed".to_owned());
+    sec_ctx.set_instance_id("inst-1".to_owned());
+    sec_ctx.commit();
+    eq.roundtrip(&mut creator)?;
+    drop(listener);
+    drop(close_fd);
+
+    // Connect a sandboxed client through the security-context listener and inspect globals.
+    let sandbox_stream = UnixStream::connect(&sandbox_sock)?;
+    let sandbox_conn = Connection::from_socket(sandbox_stream)?;
+    let mut sandbox_eq: EventQueue<GlobalsState> = sandbox_conn.new_event_queue();
+    let sandbox_qh = sandbox_eq.handle();
+    let mut sandbox_globals = GlobalsState {
+        globals: HashMap::new(),
+        outputs: Vec::new(),
+    };
+    let _sandbox_registry = sandbox_conn.display().get_registry(&sandbox_qh, ());
+    sandbox_eq.roundtrip(&mut sandbox_globals)?;
+
+    for core_iface in [
+        "wl_compositor",
+        "wl_shm",
+        "wl_seat",
+        "wl_output",
+        "xdg_wm_base",
+    ] {
+        assert!(
+            sandbox_globals.globals.contains_key(core_iface),
+            "sandboxed client should still see `{core_iface}`"
+        );
+    }
+
+    for hidden_iface in [
+        "zwlr_data_control_manager_v1",
+        "ext_data_control_manager_v1",
+        "zwlr_layer_shell_v1",
+        "ext_session_lock_manager_v1",
+        "zwp_input_method_manager_v2",
+        "zwp_virtual_keyboard_manager_v1",
+        "ext_foreign_toplevel_list_v1",
+        "zwlr_foreign_toplevel_manager_v1",
+        "zwlr_screencopy_manager_v1",
+        "wp_security_context_manager_v1",
+    ] {
+        assert!(
+            !sandbox_globals.globals.contains_key(hidden_iface),
+            "sandboxed client MUST NOT see privileged global `{hidden_iface}`"
+        );
+    }
+
+    drop(sandbox_eq);
+    drop(sandbox_conn);
+    drop(close_keepalive);
+    drop(eq);
+    drop(conn);
+
+    let status = compositor.quit_and_wait()?;
+    assert!(status.success(), "expected clean exit 0, got {status}");
+    Ok(())
+}
+
+struct LockProbeState {
+    lock_manager: Option<ext_session_lock_manager_v1::ExtSessionLockManagerV1>,
+    output: Option<wl_output::WlOutput>,
+    shm: Option<wl_shm::WlShm>,
+    screencopy: Option<zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1>,
+    locked: bool,
+    finished: bool,
+    frames: Vec<ScreencopyFrameProbe>,
+}
+
+impl LockProbeState {
+    fn new() -> Self {
+        Self {
+            lock_manager: None,
+            output: None,
+            shm: None,
+            screencopy: None,
+            locked: false,
+            finished: false,
+            frames: Vec::new(),
+        }
+    }
+}
+
+delegate_noop!(LockProbeState: ignore ext_session_lock_manager_v1::ExtSessionLockManagerV1);
+delegate_noop!(LockProbeState: ignore wl_output::WlOutput);
+delegate_noop!(LockProbeState: ignore wl_shm::WlShm);
+delegate_noop!(LockProbeState: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(LockProbeState: ignore wl_buffer::WlBuffer);
+delegate_noop!(LockProbeState: ignore zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1);
+
+impl Dispatch<wl_registry::WlRegistry, ()> for LockProbeState {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match interface.as_str() {
+                "ext_session_lock_manager_v1" => {
+                    state.lock_manager = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "wl_output" if state.output.is_none() => {
+                    state.output = Some(registry.bind(name, version.min(4), qh, ()));
+                }
+                "wl_shm" => {
+                    state.shm = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "zwlr_screencopy_manager_v1" => {
+                    state.screencopy = Some(registry.bind(name, version.min(3), qh, ()));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<ext_session_lock_v1::ExtSessionLockV1, ()> for LockProbeState {
+    fn event(
+        state: &mut Self,
+        _: &ext_session_lock_v1::ExtSessionLockV1,
+        event: ext_session_lock_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            ext_session_lock_v1::Event::Locked => state.locked = true,
+            ext_session_lock_v1::Event::Finished => state.finished = true,
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1, usize> for LockProbeState {
+    fn event(
+        state: &mut Self,
+        _: &zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,
+        event: zwlr_screencopy_frame_v1::Event,
+        idx: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(probe) = state.frames.get_mut(*idx) else {
+            return;
+        };
+        match event {
+            zwlr_screencopy_frame_v1::Event::Buffer {
+                format,
+                width,
+                height,
+                stride,
+            } => {
+                probe.buffer_info = Some((format, width, height, stride));
+            }
+            zwlr_screencopy_frame_v1::Event::BufferDone => {
+                probe.buffer_done = true;
+            }
+            zwlr_screencopy_frame_v1::Event::Flags { flags } => {
+                probe.flags = Some(flags);
+            }
+            zwlr_screencopy_frame_v1::Event::Damage {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                probe.damage = Some((x, y, width, height));
+            }
+            zwlr_screencopy_frame_v1::Event::Ready { .. } => {
+                probe.ready = true;
+            }
+            zwlr_screencopy_frame_v1::Event::Failed => {
+                probe.failed = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn headless_session_lock_rejects_sensitive_ipc_screencopy_and_suppresses_events() -> Result<()> {
+    let compositor = HeadlessCompositor::spawn(&minimal_headless_config(0))?;
+    let mut events = compositor.connect_ipc()?.subscribe()?;
+    let mut ipc = compositor.connect_ipc()?;
+
+    let lock_conn = compositor.connect_wayland()?;
+    let mut lock_eq: EventQueue<LockProbeState> = lock_conn.new_event_queue();
+    let lock_qh = lock_eq.handle();
+    let mut lock_state = LockProbeState::new();
+    let _registry = lock_conn.display().get_registry(&lock_qh, ());
+    lock_eq.roundtrip(&mut lock_state)?;
+    lock_eq.roundtrip(&mut lock_state)?;
+
+    let lock_mgr = lock_state
+        .lock_manager
+        .as_ref()
+        .context("ext_session_lock_manager_v1 missing")?
+        .clone();
+    let output = lock_state
+        .output
+        .as_ref()
+        .context("wl_output missing")?
+        .clone();
+    let screencopy = lock_state
+        .screencopy
+        .as_ref()
+        .context("zwlr_screencopy_manager_v1 missing")?
+        .clone();
+
+    let session_lock = lock_mgr.lock(&lock_qh, ());
+    for _ in 0..20 {
+        lock_eq.roundtrip(&mut lock_state)?;
+        if lock_state.locked {
+            break;
+        }
+    }
+    assert!(lock_state.locked && !lock_state.finished);
+    wait_for_event(
+        &mut events,
+        Duration::from_secs(5),
+        "LockStateChanged(true)",
+        |ev| matches!(ev, Event::LockStateChanged { locked: true }),
+    )?;
+
+    // Allowed while locked: GetVersion & GetStatus.
+    assert!(matches!(
+        ipc.send(&Request::GetVersion)?,
+        Response::Version { .. }
+    ));
+    assert!(matches!(
+        ipc.send(&Request::GetStatus)?,
+        Response::Status { locked: true, .. }
+    ));
+
+    // Blocked while locked: window listing, subscribe, power/output/reload/launch mutations.
+    for blocked_req in [
+        Request::GetWindows,
+        Request::GetWorkspaces,
+        Request::GetFocusedWindow,
+        Request::GetOutputs,
+        Request::Subscribe,
+        Request::SetCaffeine {
+            enabled: Some(true),
+        },
+        Request::SetDpms { enabled: false },
+        Request::SetOutputMode {
+            mode: "external".to_owned(),
+        },
+        Request::LaunchApp {
+            candidates: vec!["true".to_owned()],
+            launch_mode: Some("always".to_owned()),
+        },
+        Request::ReloadConfig,
+    ] {
+        match ipc.send(&blocked_req)? {
+            Response::Error { message } => {
+                assert_eq!(message, "session is locked", "req={blocked_req:?}");
+            }
+            other => bail!("expected session-locked error for {blocked_req:?}, got {other:?}"),
+        }
+    }
+
+    // Screencopy must fail immediately while locked.
+    let locked_frame_idx = lock_state.frames.len();
+    lock_state.frames.push(ScreencopyFrameProbe::default());
+    let locked_frame = screencopy.capture_output(0, &output, &lock_qh, locked_frame_idx);
+    lock_eq.roundtrip(&mut lock_state)?;
+    assert!(
+        lock_state.frames[locked_frame_idx].failed && !lock_state.frames[locked_frame_idx].ready,
+        "screencopy must fail while locked"
+    );
+    locked_frame.destroy();
+
+    // Mapping an xdg_toplevel while locked must NOT emit WindowOpened or WindowFocusChanged.
+    let xdg_conn = compositor.connect_wayland()?;
+    let mut xdg_eq: EventQueue<XdgClientState> = xdg_conn.new_event_queue();
+    let xdg_qh = xdg_eq.handle();
+    let mut xdg_state = XdgClientState::new();
+    let _xdg_reg = xdg_conn.display().get_registry(&xdg_qh, ());
+    xdg_eq.roundtrip(&mut xdg_state)?;
+    xdg_state.spawn_window(&mut xdg_eq, "org.kanso.secret", "Secret Title")?;
+    assert!(matches!(
+        ipc.send(&Request::GetStatus)?,
+        Response::Status { locked: true, .. }
+    ));
+
+    // Unlock and verify normal screencopy & event flow resumes cleanly.
+    session_lock.unlock_and_destroy();
+    lock_eq.roundtrip(&mut lock_state)?;
+    let unlock_ev = wait_for_event(
+        &mut events,
+        Duration::from_secs(5),
+        "LockStateChanged(false)",
+        |ev| {
+            assert!(
+                !matches!(
+                    ev,
+                    Event::WindowOpened { .. } | Event::WindowFocusChanged { .. }
+                ),
+                "unexpected window event leaked before unlock: {ev:?}"
+            );
+            matches!(ev, Event::LockStateChanged { locked: false })
+        },
+    )?;
+    assert_eq!(unlock_ev, Event::LockStateChanged { locked: false });
+
+    // Post-unlock screencopy succeeds again.
+    let unlocked_idx = lock_state.frames.len();
+    lock_state.frames.push(ScreencopyFrameProbe::default());
+    let unlocked_frame = screencopy.capture_output(0, &output, &lock_qh, unlocked_idx);
+    for _ in 0..20 {
+        lock_eq.roundtrip(&mut lock_state)?;
+        if lock_state.frames[unlocked_idx].buffer_done || lock_state.frames[unlocked_idx].failed {
+            break;
+        }
+    }
+    assert!(
+        lock_state.frames[unlocked_idx].buffer_done && !lock_state.frames[unlocked_idx].failed,
+        "screencopy should succeed after unlock"
+    );
+    unlocked_frame.destroy();
+
+    drop(xdg_eq);
+    drop(xdg_conn);
+    drop(lock_eq);
+    drop(lock_conn);
+    drop(events);
+    drop(ipc);
 
     let status = compositor.quit_and_wait()?;
     assert!(status.success(), "expected clean exit 0, got {status}");

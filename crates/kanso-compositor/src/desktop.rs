@@ -217,12 +217,13 @@ impl DesktopCatalog {
             ));
         }
 
-        // 7. Direct executable fallback in `PATH` (no whitespace, no `!` Windows AUMIDs).
+        // 7. Direct executable fallback in `PATH` (no whitespace, no `!` Windows AUMIDs, no relative path).
         if !trimmed.chars().any(char::is_whitespace)
             && !trimmed.contains('!')
+            && is_safe_program_name(trimmed)
             && executable_in_path_env(trimmed, self.path_env.as_deref())
         {
-            let resolved_prog = if trimmed.starts_with("~/") || trimmed == "~" {
+            let resolved_prog = if trimmed.starts_with("~/") {
                 expand_tilde(trimmed).to_string_lossy().into_owned()
             } else {
                 trimmed.to_string()
@@ -511,6 +512,7 @@ fn parse_desktop_file(
     let mut working_dir: Option<PathBuf> = None;
     let mut terminal = false;
     let mut startup_wm_class: Option<String> = None;
+    let mut invalid_working_dir = false;
 
     for raw_line in content.lines() {
         let trimmed = raw_line.trim();
@@ -560,7 +562,12 @@ fn parse_desktop_file(
             "Path" => {
                 let unescaped = unescape_desktop_string(val);
                 if !unescaped.is_empty() {
-                    working_dir = Some(PathBuf::from(unescaped));
+                    let candidate = PathBuf::from(&unescaped);
+                    if candidate.is_absolute() {
+                        working_dir = Some(candidate);
+                    } else {
+                        invalid_working_dir = true;
+                    }
                 }
             }
             "Terminal" => terminal = parse_desktop_bool(val),
@@ -580,10 +587,14 @@ fn parse_desktop_file(
     if hidden {
         return ParseResult::HiddenMask;
     }
-    if let Some(ref ty) = entry_type {
-        if !ty.eq_ignore_ascii_case("Application") {
-            return ParseResult::Skip;
-        }
+    if !entry_type
+        .as_deref()
+        .is_some_and(|ty| ty.eq_ignore_ascii_case("Application"))
+    {
+        return ParseResult::Skip;
+    }
+    if invalid_working_dir {
+        return ParseResult::Skip;
     }
 
     let Some(exec_raw) = exec_raw else {
@@ -591,13 +602,18 @@ fn parse_desktop_file(
     };
 
     if let Some(ref try_bin) = try_exec {
-        if !try_bin.is_empty() && !executable_in_path_env(try_bin, path_env) {
+        if !try_bin.is_empty()
+            && (!is_safe_program_name(try_bin) || !executable_in_path_env(try_bin, path_env))
+        {
             return ParseResult::Skip;
         }
     }
 
     let parsed_argv = parse_exec_argv(&exec_raw);
-    if parsed_argv.is_empty() {
+    if parsed_argv
+        .first()
+        .is_none_or(|prog| prog.trim().is_empty() || !is_safe_program_name(prog))
+    {
         return ParseResult::Skip;
     }
 
@@ -608,11 +624,7 @@ fn parse_desktop_file(
 
     let argv = if terminal {
         let term = select_terminal(terminal_env, path_env);
-        let mut wrapped = Vec::with_capacity(parsed_argv.len() + 2);
-        wrapped.push(term);
-        wrapped.push("-e".to_string());
-        wrapped.extend(parsed_argv);
-        wrapped
+        wrap_terminal_command(&term, parsed_argv)
     } else {
         parsed_argv
     };
@@ -671,9 +683,82 @@ fn unescape_exec_try(raw: &str) -> String {
         .unwrap_or_else(|| trimmed.to_string())
 }
 
+fn is_safe_program_name(program: &str) -> bool {
+    let trimmed = program.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.chars().any(char::is_control)
+    {
+        return false;
+    }
+    if trimmed.starts_with("~/") {
+        return expand_tilde(trimmed).is_absolute();
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        return Path::new(trimmed).is_absolute();
+    }
+    true
+}
+
+fn is_safe_terminal_env(term: &str) -> bool {
+    if term.is_empty()
+        || term.chars().any(|c| c.is_whitespace() || c.is_control())
+        || term.chars().any(|c| {
+            matches!(
+                c,
+                ';' | '&'
+                    | '|'
+                    | '$'
+                    | '`'
+                    | '<'
+                    | '>'
+                    | '('
+                    | ')'
+                    | '{'
+                    | '}'
+                    | '*'
+                    | '?'
+                    | '['
+                    | ']'
+                    | '~'
+                    | '!'
+                    | '#'
+                    | '\\'
+                    | '\''
+                    | '"'
+            )
+        })
+    {
+        return false;
+    }
+    is_safe_program_name(term)
+}
+
+fn wrap_terminal_command(term: &str, parsed_argv: Vec<String>) -> Vec<String> {
+    let base = basename_lower(term);
+    let mut wrapped = Vec::with_capacity(parsed_argv.len() + 3);
+    wrapped.push(term.to_string());
+    match base.as_deref() {
+        Some("kitty" | "foot" | "footclient") => {
+            wrapped.push("--".to_string());
+        }
+        Some("wezterm") => {
+            wrapped.push("start".to_string());
+            wrapped.push("--".to_string());
+        }
+        _ => {
+            wrapped.push("-e".to_string());
+        }
+    }
+    wrapped.extend(parsed_argv);
+    wrapped
+}
+
 fn select_terminal(terminal_env: Option<&str>, path_env: Option<&OsStr>) -> String {
     if let Some(term) = terminal_env.map(str::trim).filter(|s| !s.is_empty()) {
-        if executable_in_path_env(term, path_env) {
+        if is_safe_terminal_env(term) && executable_in_path_env(term, path_env) {
             return term.to_string();
         }
     }
@@ -681,9 +766,6 @@ fn select_terminal(terminal_env: Option<&str>, path_env: Option<&OsStr>) -> Stri
         if executable_in_path_env(candidate, path_env) {
             return (*candidate).to_string();
         }
-    }
-    if let Some(term) = terminal_env.map(str::trim).filter(|s| !s.is_empty()) {
-        return term.to_string();
     }
     "xterm".to_string()
 }
@@ -805,9 +887,11 @@ fn clean_field_codes(token: &str) -> String {
                     prev_char = Some('%');
                     continue;
                 }
-                Some(code @ ('f' | 'F' | 'u' | 'U')) => {
-                    // Only strip embedded `%f`/`%u` (or `%F`/`%U`) when standalone at a boundary,
-                    // never touching URL percent-escapes like `%F0%9F` inside `--app-launch-url=`.
+                Some(
+                    'f' | 'F' | 'u' | 'U' | 'i' | 'c' | 'k' | 'd' | 'D' | 'n' | 'N' | 'v' | 'm',
+                ) => {
+                    // Only strip embedded desktop field codes when standalone at a boundary,
+                    // never touching URL percent-escapes like `%F0%9F` or `%D0%9F` inside args.
                     let mut lookahead = chars.clone();
                     lookahead.next();
                     let next_after_code = lookahead.peek().copied();
@@ -817,7 +901,6 @@ fn clean_field_codes(token: &str) -> String {
                         chars.next();
                         continue;
                     }
-                    let _ = code;
                 }
                 _ => {}
             }
@@ -1053,7 +1136,8 @@ mod tests {
             b"[Desktop Entry]\nType=Application\nHidden=true\nName=Hidden App\nExec=sh\n",
         );
         // Malformed non-UTF8 bytes inside localized comment should not panic.
-        let mut non_utf8 = b"[Desktop Entry]\nName=NonUtf8 App\nComment[xx]=".to_vec();
+        let mut non_utf8 =
+            b"[Desktop Entry]\nType=Application\nName=NonUtf8 App\nComment[xx]=".to_vec();
         non_utf8.extend_from_slice(&[0xff, 0xfe, 0x80]);
         non_utf8.extend_from_slice(b"\nExec=sh\n");
         dir.write("nonutf8.desktop", &non_utf8);
@@ -1223,5 +1307,103 @@ mod tests {
         cat.invalidate();
         cat.refresh_if_stale();
         assert!(cat.resolve_candidate("New App").is_some());
+    }
+
+    #[test]
+    fn rejects_missing_type_empty_exec_relative_path_and_flag_exec() {
+        let dir = TestDir::new("hygiene");
+        dir.write(
+            "missing-type.desktop",
+            b"[Desktop Entry]\nName=No Type\nExec=sh\n",
+        );
+        dir.write(
+            "empty-exec.desktop",
+            b"[Desktop Entry]\nType=Application\nName=Empty Exec\nExec=\"\"\n",
+        );
+        dir.write(
+            "blank-exec.desktop",
+            b"[Desktop Entry]\nType=Application\nName=Blank Exec\nExec=\"   \"\n",
+        );
+        dir.write(
+            "flag-exec.desktop",
+            b"[Desktop Entry]\nType=Application\nName=Flag Exec\nExec=-evil --arg\n",
+        );
+        dir.write(
+            "rel-exec.desktop",
+            b"[Desktop Entry]\nType=Application\nName=Rel Exec\nExec=./evil\n",
+        );
+        dir.write(
+            "rel-path.desktop",
+            b"[Desktop Entry]\nType=Application\nName=Rel Path\nPath=relative/dir\nExec=sh\n",
+        );
+        dir.write(
+            "valid.desktop",
+            b"[Desktop Entry]\nType=Application\nName=Valid\nPath=/tmp\nExec=sh --icon=%i --name=%c --file=%k --dir=%d,%D,%n,%N,%v,%m\n",
+        );
+
+        let cat = DesktopCatalog::from_dirs(vec![dir.path().to_path_buf()]);
+        assert_eq!(cat.entries().len(), 1);
+        assert_eq!(cat.entries()[0].stem, "valid");
+        assert_eq!(
+            cat.entries()[0].argv,
+            vec!["sh", "--icon=", "--name=", "--file=", "--dir=,,,,,"]
+        );
+        assert!(cat.resolve_candidate("./evil").is_none());
+        assert!(cat.resolve_candidate("../evil").is_none());
+    }
+
+    #[test]
+    fn terminal_wrapping_handles_known_terminals_and_rejects_unsafe_env() {
+        let dir = TestDir::new("term-wrap");
+        let kitty = dir.write_exec("bin/kitty");
+        let foot = dir.write_exec("bin/foot");
+        let alacritty = dir.write_exec("bin/alacritty");
+        let wezterm = dir.write_exec("bin/wezterm");
+        let xterm = dir.write_exec("bin/xterm");
+        let _ = (&foot, &alacritty, &wezterm, &xterm);
+
+        let bin_dir = OsString::from(kitty.parent().unwrap().as_os_str());
+        dir.write(
+            "htop.desktop",
+            b"[Desktop Entry]\nType=Application\nName=Htop\nTerminal=true\nExec=htop --sort-key=PERCENT_CPU\n",
+        );
+
+        let cases: &[(&str, &[&str])] = &[
+            ("kitty", &["kitty", "--", "htop", "--sort-key=PERCENT_CPU"]),
+            ("foot", &["foot", "--", "htop", "--sort-key=PERCENT_CPU"]),
+            (
+                "wezterm",
+                &["wezterm", "start", "--", "htop", "--sort-key=PERCENT_CPU"],
+            ),
+            (
+                "alacritty",
+                &["alacritty", "-e", "htop", "--sort-key=PERCENT_CPU"],
+            ),
+            ("xterm", &["xterm", "-e", "htop", "--sort-key=PERCENT_CPU"]),
+            // Unsafe `$TERMINAL` values are rejected and fall back cleanly to `kitty`.
+            (
+                "kitty; rm -rf /",
+                &["kitty", "--", "htop", "--sort-key=PERCENT_CPU"],
+            ),
+            (
+                "kitty --hold",
+                &["kitty", "--", "htop", "--sort-key=PERCENT_CPU"],
+            ),
+            (
+                "./kitty",
+                &["kitty", "--", "htop", "--sort-key=PERCENT_CPU"],
+            ),
+        ];
+
+        for &(term_env, expected_argv) in cases {
+            let cat = DesktopCatalog::from_dirs_with_env(
+                vec![dir.path().to_path_buf()],
+                Some(bin_dir.clone()),
+                Some(term_env.to_string()),
+            );
+            let resolved = cat.resolve_candidate("htop").unwrap();
+            let actual: Vec<&str> = resolved.argv.iter().map(String::as_str).collect();
+            assert_eq!(actual, expected_argv, "TERMINAL={term_env:?}");
+        }
     }
 }

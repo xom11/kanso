@@ -1280,7 +1280,8 @@ impl KansoState<DrmBackend> {
             }
         }
 
-        let locked = self.power.is_locked();
+        let locked = self.is_session_locked();
+        let dnd_icon = if locked { None } else { self.dnd_icon.as_ref() };
         let pointer_loc = self.pointer.current_location();
         let out_geo = self
             .space
@@ -1332,7 +1333,7 @@ impl KansoState<DrmBackend> {
             Some(cursor_cache),
             cursor_theme,
             cursor_size,
-            self.dnd_icon.as_ref(),
+            dnd_icon,
             &mut renderer,
         );
         let (elements, clear_color) = collect_output_elements(
@@ -1399,26 +1400,30 @@ impl KansoState<DrmBackend> {
         if self.screencopy_state.has_ready_for_output(&output) {
             let frames = self.screencopy_state.take_ready_for_output(&output);
             if !frames.is_empty() {
-                let now: Duration = self.clock.now().into();
-                fulfill_screencopy_frames_with_cache::<DrmRenderer<'_>, GlesTexture>(
-                    &mut renderer,
-                    Fourcc::Abgr8888,
-                    &output,
-                    true,
-                    locked,
-                    &self.outputs,
-                    &self.space,
-                    &self.wm,
-                    &self.windows,
-                    pointer_loc,
-                    &self.cursor_status,
-                    cursor_cache,
-                    cursor_theme,
-                    cursor_size,
-                    self.dnd_icon.as_ref(),
-                    now,
-                    frames,
-                );
+                if locked {
+                    fail_frames(frames);
+                } else {
+                    let now: Duration = self.clock.now().into();
+                    fulfill_screencopy_frames_with_cache::<DrmRenderer<'_>, GlesTexture>(
+                        &mut renderer,
+                        Fourcc::Abgr8888,
+                        &output,
+                        true,
+                        locked,
+                        &self.outputs,
+                        &self.space,
+                        &self.wm,
+                        &self.windows,
+                        pointer_loc,
+                        &self.cursor_status,
+                        cursor_cache,
+                        cursor_theme,
+                        cursor_size,
+                        dnd_icon,
+                        now,
+                        frames,
+                    );
+                }
             }
         }
     }
@@ -1433,7 +1438,8 @@ impl KansoState<DrmBackend> {
             }
         }
 
-        let locked = self.power.is_locked();
+        let locked = self.is_session_locked();
+        let dnd_icon = if locked { None } else { self.dnd_icon.as_ref() };
         let pointer_loc = self.pointer.current_location();
         let now: Duration = self.clock.now().into();
         let primary_gpu = self.backend.primary_gpu;
@@ -1443,10 +1449,11 @@ impl KansoState<DrmBackend> {
             if frames.is_empty() {
                 continue;
             }
-            let output_active = self
-                .outputs
-                .iter()
-                .any(|mo| mo.output == output && mo.enabled && mo.dpms_on);
+            let output_active = !locked
+                && self
+                    .outputs
+                    .iter()
+                    .any(|mo| mo.output == output && mo.enabled && mo.dpms_on);
             if !output_active {
                 fail_frames(frames);
                 continue;
@@ -1501,7 +1508,7 @@ impl KansoState<DrmBackend> {
                 cursor_cache,
                 cursor_theme,
                 cursor_size,
-                self.dnd_icon.as_ref(),
+                dnd_icon,
                 now,
                 frames,
             );

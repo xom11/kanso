@@ -217,6 +217,11 @@ fn request_response_event_json_round_trip() {
 #[test]
 fn socket_discovery_precedence_and_fallback_scan() {
     let dir = tempfile::Builder::new().prefix("cdisc").tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.path(), PermissionsExt::from_mode(0o700)).unwrap();
+    }
 
     // 1. Explicit KANSO_SOCKET wins immediately.
     let explicit = discover_socket_path(
@@ -241,6 +246,51 @@ fn socket_discovery_precedence_and_fallback_scan() {
     fs::write(&primary_sock, "").unwrap();
     let exact = discover_socket_path(None, Some(dir.path()), Some("wayland-9"));
     assert_eq!(exact, primary_sock);
+}
+
+#[cfg(unix)]
+#[test]
+fn socket_discovery_rejects_symlinks_lax_dirs_and_path_traversal() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let dir = tempfile::Builder::new().prefix("csec").tempdir().unwrap();
+    let target_dir = dir.path().join("real");
+    fs::create_dir_all(&target_dir).unwrap();
+    fs::set_permissions(&target_dir, PermissionsExt::from_mode(0o700)).unwrap();
+    let target_sock = target_dir.join("kanso-wayland-0.sock");
+    fs::write(&target_sock, "").unwrap();
+
+    // Symlinked XDG_RUNTIME_DIR is rejected and falls back to per-UID directory.
+    let link_dir = dir.path().join("link-runtime");
+    symlink(&target_dir, &link_dir).unwrap();
+    let from_symlink = discover_socket_path(None, Some(&link_dir), Some("wayland-0"));
+    assert!(from_symlink.starts_with(kanso_ipc::fallback_runtime_dir()));
+
+    // World/group-readable XDG_RUNTIME_DIR (0o755) is rejected and falls back to per-UID directory.
+    let lax_dir = dir.path().join("lax-runtime");
+    fs::create_dir_all(&lax_dir).unwrap();
+    fs::set_permissions(&lax_dir, PermissionsExt::from_mode(0o755)).unwrap();
+    fs::write(lax_dir.join("kanso-wayland-0.sock"), "").unwrap();
+    let from_lax = discover_socket_path(None, Some(&lax_dir), Some("wayland-0"));
+    assert!(from_lax.starts_with(kanso_ipc::fallback_runtime_dir()));
+
+    // Symlinked socket inside an otherwise valid 0o700 dir is ignored.
+    let secure_dir = dir.path().join("secure");
+    fs::create_dir_all(&secure_dir).unwrap();
+    fs::set_permissions(&secure_dir, PermissionsExt::from_mode(0o700)).unwrap();
+    let symlinked_sock = secure_dir.join("kanso-wayland-0.sock");
+    symlink(&target_sock, &symlinked_sock).unwrap();
+    let real_fallback = secure_dir.join("kanso-wayland-1.sock");
+    fs::write(&real_fallback, "").unwrap();
+    let resolved = discover_socket_path(None, Some(&secure_dir), Some("wayland-0"));
+    assert_eq!(resolved, real_fallback);
+
+    // Path traversal in WAYLAND_DISPLAY is ignored cleanly.
+    let clean_dir = dir.path().join("clean");
+    fs::create_dir_all(&clean_dir).unwrap();
+    fs::set_permissions(&clean_dir, PermissionsExt::from_mode(0o700)).unwrap();
+    let traversal = discover_socket_path(None, Some(&clean_dir), Some("../evil"));
+    assert_eq!(traversal, clean_dir.join("kanso-wayland-0.sock"));
 }
 
 #[test]

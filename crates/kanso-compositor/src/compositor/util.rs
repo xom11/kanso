@@ -29,16 +29,28 @@ pub fn block_compositor_signals() {
     }
 }
 
-/// Restore an empty blocked-signal mask in spawned child processes before `exec`.
+/// Restore an empty blocked-signal mask and set `CLOSE_RANGE_CLOEXEC` on FDs `>= 3`
+/// in spawned child processes before `exec`.
 ///
 /// `calloop::signals::Signals` blocks `SIGINT`/`SIGTERM`/`SIGCHLD` on the compositor thread,
 /// which children would otherwise inherit across `fork`/`exec`.
 pub fn reset_child_signal_mask(cmd: &mut Command) {
-    // Safety: `SigSet::empty()` and `sigprocmask(SIG_SETMASK, ...)` are async-signal-safe and allocate-free.
+    // Safety: `SigSet::empty()`, `sigprocmask(SIG_SETMASK, ...)`, and `SYS_close_range`
+    // (`CLOSE_RANGE_CLOEXEC`) are async-signal-safe and allocate-free.
     unsafe {
         cmd.pre_exec(|| {
             let empty = SigSet::empty();
             let _ = sigprocmask(SigmaskHow::SIG_SETMASK, Some(&empty), None);
+            #[cfg(target_os = "linux")]
+            {
+                // Best-effort sanitization of unexpected inherited FDs >= 3; ignores ENOSYS on older kernels.
+                let _ = libc::syscall(
+                    libc::SYS_close_range,
+                    3usize,
+                    usize::MAX,
+                    libc::CLOSE_RANGE_CLOEXEC as usize,
+                );
+            }
             Ok(())
         });
     }
@@ -388,5 +400,27 @@ mod tests {
             .nth(1)
             .expect("SigBlk value in /proc/self/status");
         assert_eq!(hex, "0000000000000000");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reset_child_signal_mask_marks_extra_fds_cloexec() {
+        use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+        // Duplicate stdout without FD_CLOEXEC so it would leak into child unless close_range runs.
+        let leaked_raw = unsafe { libc::dup(1) };
+        assert!(leaked_raw >= 3, "expected dup fd >= 3, got {leaked_raw}");
+        let leaked = unsafe { OwnedFd::from_raw_fd(leaked_raw) };
+        let fd_num = leaked.as_raw_fd();
+
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", &format!("test ! -e /proc/self/fd/{fd_num}")]);
+        reset_child_signal_mask(&mut cmd);
+        let status = cmd.status().expect("spawn sh checking /proc/self/fd");
+        drop(leaked);
+        assert!(
+            status.success(),
+            "expected extra fd {fd_num} to be closed on exec via CLOSE_RANGE_CLOEXEC"
+        );
     }
 }

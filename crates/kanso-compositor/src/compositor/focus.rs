@@ -516,7 +516,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
         let out_geo = self.space.output_geometry(&output)?;
         let local_pos = pos - out_geo.loc.to_f64();
 
-        if self.power.is_locked() {
+        if self.is_session_locked() {
             let managed = self.outputs.iter().find(|o| o.output == output)?;
             let lock_surface = managed.lock_surface.as_ref()?;
             let wl_surface = lock_surface.wl_surface();
