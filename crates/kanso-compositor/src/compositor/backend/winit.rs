@@ -32,7 +32,7 @@ use crate::compositor::render::{
     collect_output_elements, collect_pointer_and_dnd_elements_with_cache, post_repaint_output,
     CursorCache, LOCK_CLEAR_COLOR,
 };
-use crate::compositor::screencopy::fulfill_screencopy_frames_with_cache;
+use crate::compositor::screencopy::{fulfill_screencopy_frames_with_cache, CachedScreencopyTarget};
 use crate::compositor::state::{build_output_from_snapshot, KansoState, ManagedOutput};
 use crate::compositor::util::{convert_output_mode, convert_scale_rules};
 
@@ -41,6 +41,7 @@ pub struct WinitBackend {
     damage_tracker: OutputDamageTracker,
     dmabuf_state: (DmabufState, DmabufGlobal, Option<DmabufFeedback>),
     cursor_cache: CursorCache,
+    screencopy_target: Option<CachedScreencopyTarget<GlesTexture>>,
     full_redraw: u8,
     needs_redraw: bool,
 }
@@ -223,6 +224,7 @@ pub fn run(
         damage_tracker,
         dmabuf_state,
         cursor_cache,
+        screencopy_target: None,
         full_redraw: 2,
         needs_redraw: true,
     };
@@ -473,10 +475,13 @@ fn process_winit_screencopy(state: &mut KansoState<WinitBackend>) {
         let backend_wrap = &mut state.backend;
         let renderer = backend_wrap.backend.renderer();
         let cursor_cache = &mut backend_wrap.cursor_cache;
+        let screencopy_target = &mut backend_wrap.screencopy_target;
 
         fulfill_screencopy_frames_with_cache::<GlesRenderer, GlesTexture>(
             renderer,
-            Fourcc::Abgr8888,
+            Fourcc::Argb8888,
+            Some(Fourcc::Abgr8888),
+            Some(screencopy_target),
             &output,
             output_active,
             locked,

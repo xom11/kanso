@@ -77,6 +77,6 @@ rev = "54cf9c10fe214066f2e69f43784aafde0d921682"
 [profile.release]
 opt-level = 3
 lto = "thin"
-# Keep memory usage bounded on 7-8 GiB RAM Linux builders while preserving solid optimization.
-codegen-units = 16
+codegen-units = 1
+panic = "abort"
 strip = true

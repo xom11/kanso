@@ -34,6 +34,9 @@ pub trait BackendOps {
     fn early_import(&mut self, surface: &WlSurface);
     fn update_led_state(&mut self, led_state: LedState);
     fn request_redraw(&mut self);
+    fn request_redraw_output(&mut self, _output: &Output) {
+        self.request_redraw();
+    }
     fn change_vt(&mut self, vt: i32);
     fn reapply_libinput_config(&mut self, input_cfg: &InputConfig);
 }
@@ -42,7 +45,7 @@ pub trait BackendOps {
 pub fn compute_frame_flags(hw: &HardwareConfig) -> FrameFlags {
     let mut flags = FrameFlags::empty();
     if hw.direct_scanout {
-        flags |= FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT | FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT;
+        flags |= FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY;
     }
     if hw.hardware_cursors {
         flags |= FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT;
@@ -64,6 +67,9 @@ pub fn register_signal_handlers<B: BackendOps + 'static>(
                         state.power.reap_lock_child();
                         if let Some(ref mut logind) = state.logind {
                             logind.reap_exited();
+                        }
+                        if let Some(ref mut xw) = state.xwayland {
+                            xw.reap_and_rearm(&state.handle);
                         }
                     }
                     Signal::SIGINT | Signal::SIGTERM => {

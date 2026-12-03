@@ -7,7 +7,7 @@ pub mod client;
 pub mod protocol;
 pub mod socket;
 
-pub use cli::{format_response, MsgArgs, MsgCommand};
+pub use cli::{format_response, run_msg, MsgArgs, MsgCommand};
 pub use client::{send_once, EventStream, IpcClient};
 pub use protocol::{
     decode_line, encode_line, read_bounded_line, Event, OutputInfo, Request, Response, WindowInfo,

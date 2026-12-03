@@ -104,9 +104,20 @@ impl<B: BackendOps + 'static> KansoState<B> {
     fn activate_virtual_keymap(&mut self, owner: KeymapOwner, keymap: Option<KeymapFile>) {
         match keymap {
             Some(km) => {
+                if self
+                    .physical_keymap
+                    .as_ref()
+                    .is_some_and(|physical_km| physical_km.id() == km.id())
+                {
+                    self.ensure_physical_keymap_active();
+                    return;
+                }
                 let Some(keyboard) = self.seat.get_keyboard() else {
                     return;
                 };
+                if self.active_keymap_owner == owner && keyboard.keymap_file().id() == km.id() {
+                    return;
+                }
                 if keyboard.keymap_file().id() != km.id() {
                     if let Err(err) = keyboard.set_keymap_from_keymap_file(self, km) {
                         warn!(?err, "failed activating virtual keyboard keymap");
@@ -175,7 +186,9 @@ impl<B: BackendOps + 'static> KansoState<B> {
         match event {
             InputEvent::Keyboard { event } => {
                 self.notify_user_activity();
-                self.ensure_physical_keymap_active();
+                if !self.seat.input_method().keyboard_grabbed() {
+                    self.ensure_physical_keymap_active();
+                }
                 let keycode = event.key_code();
                 let key_state = event.state();
                 let time = event.time();
@@ -211,17 +224,10 @@ impl<B: BackendOps + 'static> KansoState<B> {
             }
             InputEvent::PointerMotionAbsolute { event } => {
                 self.notify_user_activity();
-                let Some(output) = self.primary_enabled_output() else {
+                let Some((origin, total_size)) = self.enabled_outputs_bounding_rect() else {
                     return;
                 };
-                let out_rect = self.output_logical_rect(&output);
-                let target_size: Size<i32, Logical> = (
-                    out_rect.width.round() as i32,
-                    out_rect.height.round() as i32,
-                )
-                    .into();
-                let pos =
-                    event.position_transformed(target_size) + Point::from((out_rect.x, out_rect.y));
+                let pos = event.position_transformed(total_size) + origin.to_f64();
                 let clamped = self.clamp_pointer_to_outputs(pos);
                 let cur = self
                     .seat
@@ -312,7 +318,11 @@ impl<B: BackendOps + 'static> KansoState<B> {
                     },
                 );
                 pointer.frame(self);
-                self.backend.request_redraw();
+                if let Some(out) = self.output_at(pos) {
+                    self.backend.request_redraw_output(&out);
+                } else {
+                    self.backend.request_redraw();
+                }
             }
             InputEvent::PointerAxis { event } => {
                 self.notify_user_activity();
@@ -537,15 +547,33 @@ impl<B: BackendOps + 'static> KansoState<B> {
         }
     }
 
+    fn enabled_outputs_bounding_rect(&self) -> Option<(Point<i32, Logical>, Size<i32, Logical>)> {
+        let rects: Vec<kanso_core::LogicalRect> = self
+            .outputs
+            .iter()
+            .filter(|mo| mo.enabled)
+            .map(|mo| self.output_logical_rect(&mo.output))
+            .collect();
+        bounding_rect_for_outputs(&rects)
+    }
+
+    fn touch_target_output(&self) -> Option<Output> {
+        self.outputs
+            .iter()
+            .find(|mo| mo.enabled && mo.is_internal)
+            .map(|mo| mo.output.clone())
+            .or_else(|| self.primary_enabled_output())
+    }
+
     fn touch_position_transformed<I: InputBackend, E: TouchEvent<I> + AbsolutePositionEvent<I>>(
         &self,
         event: &E,
     ) -> Option<Point<f64, Logical>> {
-        let output = self.primary_enabled_output()?;
+        let output = self.touch_target_output()?;
         let out_rect = self.output_logical_rect(&output);
         let size: Size<i32, Logical> = (
-            out_rect.width.round() as i32,
-            out_rect.height.round() as i32,
+            out_rect.width.round().max(1.0) as i32,
+            out_rect.height.round().max(1.0) as i32,
         )
             .into();
         Some(event.position_transformed(size) + Point::from((out_rect.x, out_rect.y)))
@@ -611,6 +639,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
             confined_location
         };
 
+        let prev_pos = pointer.current_location();
         let serial = SERIAL_COUNTER.next_serial();
         let under = self
             .surface_under(target_pos)
@@ -634,7 +663,19 @@ impl<B: BackendOps + 'static> KansoState<B> {
             },
         );
         pointer.frame(self);
-        self.backend.request_redraw();
+        let prev_out = self.output_at(prev_pos);
+        let next_out = self.output_at(target_pos);
+        if let Some(ref out) = next_out {
+            self.backend.request_redraw_output(out);
+        }
+        if let Some(ref out) = prev_out {
+            if next_out.as_ref() != Some(out) {
+                self.backend.request_redraw_output(out);
+            }
+        }
+        if prev_out.is_none() && next_out.is_none() {
+            self.backend.request_redraw();
+        }
     }
 
     fn focused_surface_rect(&self, wl_surf: &WlSurface) -> Option<LogicalRect> {
@@ -793,13 +834,12 @@ impl<B: BackendOps + 'static> KansoState<B> {
 impl<B: BackendOps + 'static> VirtualKeyboardHandler for KansoState<B> {
     fn process_virtual_keyboard_event(&mut self, event: InputEvent<VirtualKeyboardBackend>) {
         match event {
-            InputEvent::DeviceAdded { device } => {
-                let owner = KeymapOwner::from_virtual_device(&device);
-                self.activate_virtual_keymap(owner, device.keymap());
-            }
+            InputEvent::DeviceAdded { .. } => {}
             InputEvent::Special(VirtualKeyboardSpecialEvent::KeymapChanged { device }) => {
                 let owner = KeymapOwner::from_virtual_device(&device);
-                self.activate_virtual_keymap(owner, device.keymap());
+                if self.active_keymap_owner == owner {
+                    self.activate_virtual_keymap(owner, device.keymap());
+                }
             }
             InputEvent::Keyboard { event } => {
                 self.notify_user_activity();
@@ -849,14 +889,12 @@ impl<B: BackendOps + 'static> VirtualKeyboardHandler for KansoState<B> {
                 }
             }
             InputEvent::Special(VirtualKeyboardSpecialEvent::Modifiers {
-                device,
                 mods_depressed,
                 mods_latched,
                 mods_locked,
                 group,
+                ..
             }) => {
-                let owner = KeymapOwner::from_virtual_device(&device);
-                self.activate_virtual_keymap(owner, device.keymap());
                 if let Some(keyboard) = self.seat.get_keyboard() {
                     keyboard.with_xkb_state(self, |mut ctx| {
                         ctx.set_modifier_mask(mods_depressed, mods_latched, mods_locked, group)
@@ -1248,5 +1286,53 @@ impl<B: BackendOps + 'static> PointerGrab<KansoState<B>> for PointerResizeWindow
             });
             managed.toplevel.send_pending_configure();
         }
+    }
+}
+
+fn bounding_rect_for_outputs(
+    rects: &[kanso_core::LogicalRect],
+) -> Option<(Point<i32, Logical>, Size<i32, Logical>)> {
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    let mut any = false;
+    for r in rects {
+        any = true;
+        let rx = r.x.round() as i32;
+        let ry = r.y.round() as i32;
+        let rw = r.width.round().max(1.0) as i32;
+        let rh = r.height.round().max(1.0) as i32;
+        min_x = min_x.min(rx);
+        min_y = min_y.min(ry);
+        max_x = max_x.max(rx + rw);
+        max_y = max_y.max(ry + rh);
+    }
+    if !any {
+        return None;
+    }
+    Some((
+        Point::from((min_x, min_y)),
+        Size::from(((max_x - min_x).max(1), (max_y - min_y).max(1))),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kanso_core::LogicalRect;
+
+    #[test]
+    fn bounding_rect_for_outputs_spans_multiple_monitors() {
+        assert_eq!(bounding_rect_for_outputs(&[]), None);
+
+        let dual = [
+            LogicalRect::new(0.0, 0.0, 1536.0, 864.0),
+            LogicalRect::new(1536.0, -108.0, 1920.0, 1080.0),
+        ];
+        assert_eq!(
+            bounding_rect_for_outputs(&dual),
+            Some((Point::from((0, -108)), Size::from((3456, 1080))))
+        );
     }
 }

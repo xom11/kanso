@@ -235,6 +235,8 @@ fn process_headless_screencopy(state: &mut KansoState<HeadlessBackend>) {
         fulfill_screencopy_frames_with_cache::<PixmanRenderer, pixman::Image<'static, 'static>>(
             &mut state.backend.renderer,
             Fourcc::Argb8888,
+            None,
+            None,
             &output,
             output_active,
             locked,

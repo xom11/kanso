@@ -589,3 +589,30 @@ fn cli_msg_args_parse_all_subcommands_and_flags() {
         .unwrap()
         .contains("\"output_mode\": \"external\""));
 }
+
+#[test]
+fn standalone_kanso_msg_cli_parses_subcommands_and_flags() {
+    let parsed = MsgArgs::try_parse_standalone_from([
+        "kanso-msg",
+        "--json",
+        "--socket",
+        "/tmp/kanso-wayland-0.sock",
+        "focus-window",
+        "17",
+    ])
+    .unwrap();
+    assert!(parsed.json);
+    assert_eq!(
+        parsed.socket.as_deref(),
+        Some(Path::new("/tmp/kanso-wayland-0.sock"))
+    );
+    assert_eq!(parsed.to_request(), Request::FocusWindow { id: 17 });
+
+    let status_cmd = MsgArgs::try_parse_standalone_from(["kanso-msg", "status"]).unwrap();
+    assert_eq!(status_cmd.to_request(), Request::GetStatus);
+
+    // Ensure standalone binary metadata exposes `--version` cleanly.
+    let help_err = MsgArgs::try_parse_standalone_from(["kanso-msg", "--version"]).unwrap_err();
+    assert_eq!(help_err.kind(), clap::error::ErrorKind::DisplayVersion);
+    assert!(help_err.to_string().contains("kanso-msg"));
+}

@@ -587,11 +587,21 @@ fn handle_copy<D>(
     state.screencopy_frame_queued(&output);
 }
 
+/// Cached offscreen render target reused across screencopy captures with matching dimensions.
+#[derive(Debug)]
+pub struct CachedScreencopyTarget<Target> {
+    pub target: Target,
+    pub size: Size<i32, BufferCoords>,
+    pub fourcc: Fourcc,
+}
+
 /// Composite `output` into an offscreen target using [`CursorCache`] for themed HiDPI cursors.
 #[allow(clippy::too_many_arguments)]
 pub fn fulfill_screencopy_frames_with_cache<R, Target>(
     renderer: &mut R,
     render_fourcc: Fourcc,
+    fallback_fourcc: Option<Fourcc>,
+    mut target_cache: Option<&mut Option<CachedScreencopyTarget<Target>>>,
     output: &Output,
     output_active: bool,
     locked: bool,
@@ -643,6 +653,8 @@ pub fn fulfill_screencopy_frames_with_cache<R, Target>(
         fulfill_screencopy_group(
             renderer,
             render_fourcc,
+            fallback_fourcc,
+            target_cache.as_deref_mut(),
             output,
             mode.size,
             include_cursor,
@@ -663,10 +675,62 @@ pub fn fulfill_screencopy_frames_with_cache<R, Target>(
     }
 }
 
+fn try_bind_target<R, Target>(renderer: &mut R, target: &mut Target) -> Result<(), R::Error>
+where
+    R: Bind<Target>,
+{
+    let fb = renderer.bind(target)?;
+    drop(fb);
+    Ok(())
+}
+
+fn acquire_offscreen_target<R, Target>(
+    renderer: &mut R,
+    render_fourcc: Fourcc,
+    fallback_fourcc: Option<Fourcc>,
+    buffer_size: Size<i32, BufferCoords>,
+    cached: Option<CachedScreencopyTarget<Target>>,
+) -> Result<(Target, Fourcc), R::Error>
+where
+    R: Renderer + Offscreen<Target> + Bind<Target>,
+{
+    if let Some(mut entry) = cached.filter(|c| {
+        c.size == buffer_size && (c.fourcc == render_fourcc || fallback_fourcc == Some(c.fourcc))
+    }) {
+        if try_bind_target(renderer, &mut entry.target).is_ok() {
+            return Ok((entry.target, entry.fourcc));
+        }
+    }
+
+    let first_err = match Offscreen::<Target>::create_buffer(renderer, render_fourcc, buffer_size) {
+        Ok(mut buf) => match try_bind_target(renderer, &mut buf) {
+            Ok(()) => return Ok((buf, render_fourcc)),
+            Err(err) => err,
+        },
+        Err(err) => err,
+    };
+
+    if let Some(fb_fourcc) = fallback_fourcc.filter(|&f| f != render_fourcc) {
+        debug!(
+            primary = ?render_fourcc,
+            fallback = ?fb_fourcc,
+            error = %first_err,
+            "screencopy falling back to secondary offscreen format"
+        );
+        let mut buf = Offscreen::<Target>::create_buffer(renderer, fb_fourcc, buffer_size)?;
+        try_bind_target(renderer, &mut buf)?;
+        return Ok((buf, fb_fourcc));
+    }
+
+    Err(first_err)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fulfill_screencopy_group<R, Target>(
     renderer: &mut R,
     render_fourcc: Fourcc,
+    fallback_fourcc: Option<Fourcc>,
+    mut target_cache: Option<&mut Option<CachedScreencopyTarget<Target>>>,
     output: &Output,
     mode_size: Size<i32, Physical>,
     include_cursor: bool,
@@ -694,11 +758,17 @@ fn fulfill_screencopy_group<R, Target>(
         .output_geometry(output)
         .unwrap_or_else(|| Rectangle::from_size((1920, 1080).into()));
 
-    let mut target = match Offscreen::<Target>::create_buffer(renderer, render_fourcc, buffer_size)
-    {
-        Ok(buf) => buf,
+    let cached = target_cache.as_deref_mut().and_then(Option::take);
+    let (mut target, active_fourcc) = match acquire_offscreen_target(
+        renderer,
+        render_fourcc,
+        fallback_fourcc,
+        buffer_size,
+        cached,
+    ) {
+        Ok(res) => res,
         Err(err) => {
-            warn!(error = %err, "screencopy failed creating offscreen render target");
+            warn!(error = %err, "screencopy failed preparing offscreen render target");
             for req in group {
                 fail_frame(&req.frame);
             }
@@ -764,6 +834,7 @@ fn fulfill_screencopy_group<R, Target>(
         return;
     }
 
+    let mut cache_healthy = true;
     for req in group {
         if !req.frame.is_alive() {
             continue;
@@ -789,10 +860,11 @@ fn fulfill_screencopy_group<R, Target>(
             continue;
         }
 
-        let mapping = match renderer.copy_framebuffer(&fb, reg, render_fourcc) {
+        let mapping = match renderer.copy_framebuffer(&fb, reg, active_fourcc) {
             Ok(m) => m,
             Err(err) => {
                 warn!(error = %err, "screencopy copy_framebuffer failed");
+                cache_healthy = false;
                 fail_frame(&req.frame);
                 continue;
             }
@@ -802,6 +874,7 @@ fn fulfill_screencopy_group<R, Target>(
             Ok(bytes) => bytes,
             Err(err) => {
                 warn!(error = %err, "screencopy map_texture failed");
+                cache_healthy = false;
                 fail_frame(&req.frame);
                 continue;
             }
@@ -849,6 +922,17 @@ fn fulfill_screencopy_group<R, Target>(
                 warn!(error = ?err, "screencopy shm buffer access failed");
                 fail_frame(&req.frame);
             }
+        }
+    }
+
+    drop(fb);
+    if cache_healthy {
+        if let Some(slot) = target_cache {
+            *slot = Some(CachedScreencopyTarget {
+                target,
+                size: buffer_size,
+                fourcc: active_fourcc,
+            });
         }
     }
 }
