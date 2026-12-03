@@ -7,6 +7,7 @@ pub mod keybinds;
 pub mod launcher;
 pub mod power;
 pub mod render;
+pub mod screencopy;
 pub mod session;
 pub mod state;
 pub mod util;

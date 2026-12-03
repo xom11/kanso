@@ -110,6 +110,7 @@ use super::input::KeymapOwner;
 use super::ipc_server::IpcServerState;
 use super::keybinds::KeybindTracker;
 use super::power::PowerManager;
+use super::screencopy::{ScreencopyHandler, ScreencopyManagerState};
 use super::session::SessionGuard;
 use super::util::{
     convert_decoration_mode, convert_mru_scope, convert_output_mode, convert_scale_rules,
@@ -219,6 +220,7 @@ pub struct KansoState<B: BackendOps + 'static> {
     pub virtual_keyboard_state: VirtualKeyboardManagerState,
     pub foreign_toplevel_list_state: ForeignToplevelListState,
     pub wlr_foreign_toplevel_state: WlrForeignToplevelManagerState,
+    pub screencopy_state: ScreencopyManagerState,
     pub presentation_state: PresentationState,
     pub single_pixel_buffer_state: SinglePixelBufferState,
     pub fixes_state: FixesState,
@@ -246,7 +248,8 @@ impl<B: BackendOps + 'static> KansoState<B> {
         backend: B,
         config: ValidatedConfig,
         config_path: Option<PathBuf>,
-        start_session_services: bool,
+        start_session_guard: bool,
+        start_xwayland: bool,
     ) -> Result<Self, String> {
         let dh = display.handle();
         let clock = Clock::new();
@@ -311,6 +314,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
         let virtual_keyboard_state = VirtualKeyboardManagerState::new::<Self, _>(&dh, |_| true);
         let foreign_toplevel_list_state = ForeignToplevelListState::new::<Self>(&dh);
         let wlr_foreign_toplevel_state = WlrForeignToplevelManagerState::new::<Self>(&dh);
+        let screencopy_state = ScreencopyManagerState::new::<Self>(&dh);
         let presentation_state = PresentationState::new::<Self>(&dh, clock.id() as u32);
         let single_pixel_buffer_state = SinglePixelBufferState::new::<Self>(&dh);
         let fixes_state = FixesState::new::<Self>(&dh);
@@ -372,17 +376,20 @@ impl<B: BackendOps + 'static> KansoState<B> {
             None
         };
 
-        let (xwayland, session_guard) = if start_session_services {
-            let xw = XwaylandSupervisor::start(&config.config.xwayland, &socket_name);
+        let xwayland = if start_xwayland {
+            XwaylandSupervisor::start(&config.config.xwayland, &socket_name)
+        } else {
+            None
+        };
+        let session_guard = if start_session_guard {
             let sock_str = ipc.socket_path().to_string_lossy().to_string();
-            let guard = SessionGuard::start(
+            Some(SessionGuard::start(
                 &socket_name,
                 &sock_str,
-                xw.as_ref().and_then(XwaylandSupervisor::display_name),
-            );
-            (xw, Some(guard))
+                xwayland.as_ref().and_then(XwaylandSupervisor::display_name),
+            ))
         } else {
-            (None, None)
+            None
         };
 
         let mut power = PowerManager::new();
@@ -438,6 +445,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
             virtual_keyboard_state,
             foreign_toplevel_list_state,
             wlr_foreign_toplevel_state,
+            screencopy_state,
             presentation_state,
             single_pixel_buffer_state,
             fixes_state,
@@ -615,8 +623,21 @@ impl<B: BackendOps + 'static> KansoState<B> {
                 map.arrange();
             }
         }
+        self.fail_inactive_screencopy_frames();
         self.broadcast_outputs_changed();
         self.sync_wm_to_wayland();
+    }
+
+    pub fn fail_inactive_screencopy_frames(&mut self) {
+        let inactive: Vec<Output> = self
+            .outputs
+            .iter()
+            .filter(|mo| !mo.enabled || !mo.dpms_on)
+            .map(|mo| mo.output.clone())
+            .collect();
+        for output in inactive {
+            self.screencopy_state.fail_output_frames(&output);
+        }
     }
 
     pub fn output_infos(&self) -> Vec<OutputInfo> {
@@ -930,6 +951,8 @@ impl<B: BackendOps + 'static> KansoState<B> {
                 self.backend.set_dpms(&mut self.outputs, enabled);
                 if enabled {
                     self.backend.request_redraw();
+                } else {
+                    self.fail_inactive_screencopy_frames();
                 }
                 self.broadcast_outputs_changed();
                 Response::Ok
@@ -2083,6 +2106,22 @@ impl<B: BackendOps + 'static> WlrForeignToplevelHandler for KansoState<B> {
         if current == Some(!fullscreen) {
             self.toggle_fullscreen_window(id, output);
         }
+    }
+}
+
+impl<B: BackendOps + 'static> ScreencopyHandler for KansoState<B> {
+    fn screencopy_state(&mut self) -> &mut ScreencopyManagerState {
+        &mut self.screencopy_state
+    }
+
+    fn screencopy_output_is_active(&self, output: &Output) -> bool {
+        self.outputs.iter().any(|mo| {
+            &mo.output == output && mo.enabled && mo.dpms_on && mo.output.current_mode().is_some()
+        })
+    }
+
+    fn screencopy_frame_queued(&mut self, _output: &Output) {
+        self.backend.request_redraw();
     }
 }
 

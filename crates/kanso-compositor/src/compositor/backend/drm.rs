@@ -25,7 +25,7 @@ use smithay::backend::input::InputEvent;
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
 use smithay::backend::renderer::damage::Error as OutputDamageTrackerError;
 use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
-use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
 use smithay::backend::renderer::multigpu::{gbm::GbmGlesBackend, GpuManager, MultiRenderer};
 use smithay::backend::renderer::{ImportDma, ImportEgl, ImportMemWl};
 use smithay::backend::session::libseat::LibSeatSession;
@@ -58,9 +58,10 @@ use tracing::{debug, error, info, warn};
 use super::{compute_frame_flags, BackendOps};
 use crate::compositor::input::apply_libinput_config;
 use crate::compositor::render::{
-    collect_output_elements, collect_pointer_and_dnd_elements, post_repaint_output,
-    take_output_presentation_feedback, KansoRenderElements,
+    collect_output_elements, collect_pointer_and_dnd_elements, load_fallback_cursor_buffer,
+    post_repaint_output, take_output_presentation_feedback, KansoRenderElements,
 };
+use crate::compositor::screencopy::{fail_frames, fulfill_screencopy_frames};
 use crate::compositor::state::{build_output_from_snapshot, KansoState, ManagedOutput};
 use crate::compositor::util::convert_scale_rules;
 
@@ -262,51 +263,6 @@ impl DrmSyncobjHandler for KansoState<DrmBackend> {
     }
 }
 
-fn load_fallback_cursor_buffer(theme_name: &str, size: u32) -> MemoryRenderBuffer {
-    let theme = xcursor::CursorTheme::load(theme_name);
-    if let Some(icon_path) = theme.load_icon("default") {
-        if let Ok(bytes) = std::fs::read(icon_path) {
-            if let Some(images) = xcursor::parser::parse_xcursor(&bytes) {
-                if let Some(best) = images
-                    .iter()
-                    .min_by_key(|img| (size as i32 - img.size as i32).abs())
-                {
-                    return MemoryRenderBuffer::from_slice(
-                        &best.pixels_rgba,
-                        Fourcc::Argb8888,
-                        (best.width as i32, best.height as i32),
-                        1,
-                        Transform::Normal,
-                        None,
-                    );
-                }
-            }
-        }
-    }
-
-    // Fallback 16x16 white/black arrow RGBA cursor when no XCursor theme is installed.
-    let mut pixels = vec![0u8; 16 * 16 * 4];
-    for y in 0..14usize {
-        for x in 0..=y.min(10) {
-            let idx = (y * 16 + x) * 4;
-            let border = x == 0 || x == y.min(10) || y == 13;
-            if border {
-                pixels[idx..idx + 4].copy_from_slice(&[0x10, 0x10, 0x10, 0xff]);
-            } else {
-                pixels[idx..idx + 4].copy_from_slice(&[0xff, 0xff, 0xff, 0xff]);
-            }
-        }
-    }
-    MemoryRenderBuffer::from_slice(
-        &pixels,
-        Fourcc::Argb8888,
-        (16, 16),
-        1,
-        Transform::Normal,
-        None,
-    )
-}
-
 fn expand_configured_drm_paths(entries: &[String]) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     for entry in entries {
@@ -423,6 +379,7 @@ pub fn run(
         backend_data,
         config,
         config_path,
+        true,
         true,
     )
     .map_err(|msg| anyhow!("{msg}"))?;
@@ -632,6 +589,9 @@ pub fn run(
         if let Err(err) = event_loop.dispatch(Some(Duration::from_millis(16)), &mut state) {
             warn!(error = %err, "calloop dispatch error");
             break;
+        }
+        if state.screencopy_state.has_pending() {
+            state.drm_process_pending_screencopy();
         }
         state.space.refresh();
         state.popups.cleanup();
@@ -1005,6 +965,7 @@ impl KansoState<DrmBackend> {
                 })
         }) {
             let mut removed = self.outputs.remove(pos);
+            self.screencopy_state.fail_output_frames(&removed.output);
             removed.output.leave_all();
             if let Some(global) = removed.global.take() {
                 self.display_handle
@@ -1127,6 +1088,8 @@ impl KansoState<DrmBackend> {
         };
 
         if !managed.enabled || !managed.dpms_on {
+            let output = managed.output.clone();
+            self.screencopy_state.fail_output_frames(&output);
             return;
         }
         let output = managed.output.clone();
@@ -1162,6 +1125,7 @@ impl KansoState<DrmBackend> {
             self.backend.gpus.renderer(&primary_gpu, &render_node, fmt)
         };
         let Ok(mut renderer) = renderer_res else {
+            self.screencopy_state.fail_output_frames(&output);
             return;
         };
 
@@ -1228,6 +1192,107 @@ impl KansoState<DrmBackend> {
                 warn!("DRM output has no mode");
             }
         }
+
+        if self.screencopy_state.has_pending_for_output(&output) {
+            let frames = self.screencopy_state.take_pending_for_output(&output);
+            let now: Duration = self.clock.now().into();
+            fulfill_screencopy_frames::<DrmRenderer<'_>, GlesTexture>(
+                &mut renderer,
+                Fourcc::Abgr8888,
+                &output,
+                true,
+                locked,
+                &self.outputs,
+                &self.space,
+                &self.wm,
+                &self.windows,
+                pointer_loc,
+                &self.cursor_status,
+                software_cursor,
+                self.dnd_icon.as_ref(),
+                now,
+                frames,
+            );
+        }
+
         let _ = io::ErrorKind::WouldBlock;
+    }
+
+    fn drm_process_pending_screencopy(&mut self) {
+        if !self.screencopy_state.has_pending() {
+            return;
+        }
+        if let CursorImageStatus::Surface(ref surf) = self.cursor_status {
+            if !surf.alive() {
+                self.cursor_status = CursorImageStatus::default_named();
+            }
+        }
+
+        let locked = self.power.is_locked();
+        let pointer_loc = self.pointer.current_location();
+        let now: Duration = self.clock.now().into();
+        let primary_gpu = self.backend.primary_gpu;
+
+        for output in self.screencopy_state.pending_outputs() {
+            let frames = self.screencopy_state.take_pending_for_output(&output);
+            if frames.is_empty() {
+                continue;
+            }
+            let output_active = self
+                .outputs
+                .iter()
+                .any(|mo| mo.output == output && mo.enabled && mo.dpms_on);
+            if !output_active {
+                fail_frames(frames);
+                continue;
+            }
+            let Some(key) = output.user_data().get::<OutputDrmKey>().copied() else {
+                fail_frames(frames);
+                continue;
+            };
+            let Some((render_node, fmt)) = self
+                .backend
+                .backends
+                .get(&key.device_id)
+                .and_then(|dev| dev.surfaces.get(&key.crtc))
+                .map(|surface| {
+                    (
+                        surface.render_node.unwrap_or(primary_gpu),
+                        surface.drm_output.format(),
+                    )
+                })
+            else {
+                fail_frames(frames);
+                continue;
+            };
+
+            let renderer_res = if primary_gpu == render_node {
+                self.backend.gpus.single_renderer(&render_node)
+            } else {
+                self.backend.gpus.renderer(&primary_gpu, &render_node, fmt)
+            };
+            let Ok(mut renderer) = renderer_res else {
+                fail_frames(frames);
+                continue;
+            };
+
+            fulfill_screencopy_frames::<DrmRenderer<'_>, GlesTexture>(
+                &mut renderer,
+                Fourcc::Abgr8888,
+                &output,
+                true,
+                locked,
+                &self.outputs,
+                &self.space,
+                &self.wm,
+                &self.windows,
+                pointer_loc,
+                &self.cursor_status,
+                Some(&self.backend.cursor_buffer),
+                self.dnd_icon.as_ref(),
+                now,
+                frames,
+            );
+        }
     }
 }
