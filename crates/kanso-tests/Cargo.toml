@@ -20,5 +20,5 @@ calloop.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 wayland-client.workspace = true
-wayland-protocols.workspace = true
-wayland-protocols-wlr.workspace = true
+wayland-protocols = { workspace = true, features = ["client"] }
+wayland-protocols-wlr = { workspace = true, features = ["client"] }
