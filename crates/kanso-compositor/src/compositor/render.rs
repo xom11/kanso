@@ -13,6 +13,7 @@ use smithay::backend::renderer::element::surface::{
 use smithay::backend::renderer::element::{
     default_primary_scanout_output_compare, AsRenderElements, Kind, RenderElementStates,
 };
+use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
 use smithay::backend::renderer::{Color32F, ImportAll, ImportMem, Renderer, Texture};
 use smithay::desktop::space::SurfaceTree;
 use smithay::desktop::utils::{
@@ -27,7 +28,7 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::render_elements;
 use smithay::utils::{IsAlive, Logical, Physical, Point, Rectangle, Scale, Transform};
 use smithay::wayland::compositor::{
-    with_states, with_surface_tree_upward, SurfaceData, TraversalAction,
+    with_states, with_surface_tree_upward, SurfaceAttributes, SurfaceData, TraversalAction,
 };
 use smithay::wayland::fractional_scale::with_fractional_scale;
 use smithay::wayland::shell::wlr_layer::Layer as WlrLayer;
@@ -251,7 +252,10 @@ where
                     f64::from(cached.hotspot.x) / buf_scale,
                     f64::from(cached.hotspot.y) / buf_scale,
                 ));
-                let pos = (rel_cursor - hotspot_logical).to_physical(scale);
+                let pos = (rel_cursor - hotspot_logical)
+                    .to_physical(scale)
+                    .to_i32_round()
+                    .to_f64();
                 if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
                     renderer,
                     pos,
@@ -368,9 +372,16 @@ where
         let Some(win) = windows.get(&id) else {
             continue;
         };
-        let win_loc = space.element_location(&win.window).unwrap_or(out_geo.loc);
-        let rel_loc: Point<i32, Physical> = (win_loc - out_geo.loc)
-            .to_f64()
+        let win_loc: Point<f64, Logical> = wm
+            .window(id)
+            .map(|w| (w.rect.x, w.rect.y).into())
+            .unwrap_or_else(|| {
+                space
+                    .element_location(&win.window)
+                    .unwrap_or(out_geo.loc)
+                    .to_f64()
+            });
+        let rel_loc: Point<i32, Physical> = (win_loc - out_geo.loc.to_f64())
             .to_physical(scale)
             .to_i32_round();
         let win_elems: Vec<KansoRenderElements<R>> =
@@ -414,6 +425,131 @@ fn update_surface_scanout_and_scale(
     }
 }
 
+fn surface_has_eligible_frame_callbacks(
+    surface: &WlSurface,
+    states: &SurfaceData,
+    output: &Output,
+) -> bool {
+    let has_buffer = states
+        .data_map
+        .get::<RendererSurfaceStateUserData>()
+        .is_some_and(|d| lock_or_recover(d).buffer().is_some());
+    if !has_buffer {
+        return false;
+    }
+    let has_callbacks = !states
+        .cached_state
+        .get::<SurfaceAttributes>()
+        .current()
+        .frame_callbacks
+        .is_empty();
+    if !has_callbacks {
+        return false;
+    }
+    surface_primary_scanout_output(surface, states).is_none_or(|out| out == *output)
+}
+
+/// Check whether any visible mapped surface on `output` currently has eligible pending `wl_surface.frame` callbacks.
+pub fn has_eligible_frame_callbacks(
+    locked: bool,
+    outputs: &[ManagedOutput],
+    space: &Space<Window>,
+    output: &Output,
+) -> bool {
+    let mut found = false;
+    if locked {
+        if let Some(mo) = outputs.iter().find(|o| &o.output == output) {
+            if let Some(ref lock_surface) = mo.lock_surface {
+                with_surface_tree_upward(
+                    lock_surface.wl_surface(),
+                    (),
+                    |_, states, _| {
+                        let mapped = states
+                            .data_map
+                            .get::<RendererSurfaceStateUserData>()
+                            .is_some_and(|d| lock_or_recover(d).buffer().is_some());
+                        if mapped {
+                            TraversalAction::DoChildren(())
+                        } else {
+                            TraversalAction::SkipChildren
+                        }
+                    },
+                    |surface, states, _| {
+                        if !found && surface_has_eligible_frame_callbacks(surface, states, output) {
+                            found = true;
+                        }
+                    },
+                    |_, _, _| !found,
+                );
+            }
+        }
+        return found;
+    }
+
+    for window in space.elements() {
+        if space.outputs_for_element(window).contains(output) {
+            window.with_surfaces(|surface, surf_states| {
+                if !found && surface_has_eligible_frame_callbacks(surface, surf_states, output) {
+                    found = true;
+                }
+            });
+            if found {
+                return true;
+            }
+        }
+    }
+
+    let map = layer_map_for_output(output);
+    for layer in map.layers() {
+        layer.with_surfaces(|surface, surf_states| {
+            if !found && surface_has_eligible_frame_callbacks(surface, surf_states, output) {
+                found = true;
+            }
+        });
+        if found {
+            return true;
+        }
+    }
+    false
+}
+
+/// Send pending `wl_surface.frame` callbacks on `output` without mutating scanout output state.
+pub fn send_pending_frame_callbacks_output(
+    locked: bool,
+    outputs: &[ManagedOutput],
+    space: &Space<Window>,
+    output: &Output,
+    time: Duration,
+) {
+    let throttle = Some(Duration::from_secs(1));
+
+    if locked {
+        if let Some(mo) = outputs.iter().find(|o| &o.output == output) {
+            if let Some(ref lock_surface) = mo.lock_surface {
+                send_frames_surface_tree(
+                    lock_surface.wl_surface(),
+                    output,
+                    time,
+                    throttle,
+                    surface_primary_scanout_output,
+                );
+            }
+        }
+        return;
+    }
+
+    for window in space.elements() {
+        if space.outputs_for_element(window).contains(output) {
+            window.send_frame(output, time, throttle, surface_primary_scanout_output);
+        }
+    }
+
+    let map = layer_map_for_output(output);
+    for layer in map.layers() {
+        layer.send_frame(output, time, throttle, surface_primary_scanout_output);
+    }
+}
+
 /// Update primary scanout outputs and send `wl_surface.frame` callbacks on `output`.
 pub fn post_repaint_output(
     locked: bool,
@@ -423,8 +559,6 @@ pub fn post_repaint_output(
     time: Duration,
     states: &RenderElementStates,
 ) {
-    let throttle = Some(Duration::from_secs(1));
-
     if locked {
         if let Some(mo) = outputs.iter().find(|o| &o.output == output) {
             if let Some(ref lock_surface) = mo.lock_surface {
@@ -438,34 +572,24 @@ pub fn post_repaint_output(
                     },
                     |_, _, _| true,
                 );
-                send_frames_surface_tree(
-                    root,
-                    output,
-                    time,
-                    throttle,
-                    surface_primary_scanout_output,
-                );
             }
         }
-        return;
-    }
+    } else {
+        for window in space.elements() {
+            window.with_surfaces(|surface, surf_states| {
+                update_surface_scanout_and_scale(surface, surf_states, output, states);
+            });
+        }
 
-    for window in space.elements() {
-        window.with_surfaces(|surface, surf_states| {
-            update_surface_scanout_and_scale(surface, surf_states, output, states);
-        });
-        if space.outputs_for_element(window).contains(output) {
-            window.send_frame(output, time, throttle, surface_primary_scanout_output);
+        let map = layer_map_for_output(output);
+        for layer in map.layers() {
+            layer.with_surfaces(|surface, surf_states| {
+                update_surface_scanout_and_scale(surface, surf_states, output, states);
+            });
         }
     }
 
-    let map = layer_map_for_output(output);
-    for layer in map.layers() {
-        layer.with_surfaces(|surface, surf_states| {
-            update_surface_scanout_and_scale(surface, surf_states, output, states);
-        });
-        layer.send_frame(output, time, throttle, surface_primary_scanout_output);
-    }
+    send_pending_frame_callbacks_output(locked, outputs, space, output, time);
 }
 
 /// Collect presentation feedback objects for surfaces rendered on `output`.

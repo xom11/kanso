@@ -1,68 +1,320 @@
-use std::io::{BufRead, BufReader};
-use std::path::Path;
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Write as _};
+use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kanso_config::XwaylandConfig;
 use nix::sys::signal::{kill, Signal};
 use nix::unistd::Pid;
+use smithay::reexports::calloop::generic::Generic;
+use smithay::reexports::calloop::{Interest, LoopHandle, Mode, PostAction, RegistrationToken};
+use smithay::reexports::rustix::io::{fcntl_getfd, fcntl_setfd, FdFlags};
+use smithay::reexports::wayland_server::DisplayHandle;
 use tracing::{debug, info, warn};
 
-const STARTUP_WAIT_MAX: Duration = Duration::from_millis(500);
-const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(10);
+use super::backend::BackendOps;
+use super::state::{ClientState, KansoState};
+
+const MAX_DISPLAY_NUM: u32 = 32;
 const RESPAWN_WINDOW: Duration = Duration::from_secs(60);
 const MAX_RESPAWNS_IN_WINDOW: usize = 5;
 
-/// Supervises a rootless `xwayland-satellite` child process for non-headless sessions.
+#[derive(Debug)]
+struct ReservedX11Display {
+    display_num: u32,
+    display: String,
+    lock_path: PathBuf,
+    fs_socket_path: PathBuf,
+    listeners: Vec<Arc<UnixListener>>,
+}
+
+impl ReservedX11Display {
+    fn cleanup_files(&mut self) {
+        // Drop listeners first so sockets release before unlinking paths.
+        self.listeners.clear();
+        let _ = fs::remove_file(&self.fs_socket_path);
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
+impl Drop for ReservedX11Display {
+    fn drop(&mut self) {
+        self.cleanup_files();
+    }
+}
+
+/// Supervises a socket-activated rootless `xwayland-satellite` bridge for non-headless sessions.
+///
+/// Pre-binds the X11 display lockfile and Unix listeners immediately at startup so `DISPLAY`
+/// is exported cleanly while spawning `xwayland-satellite -listenfd` lazily only when an X11
+/// client actually connects.
 #[derive(Debug)]
 pub struct XwaylandSupervisor {
+    reserved: Option<ReservedX11Display>,
+    listener_tokens: Vec<RegistrationToken>,
     child: Option<Child>,
-    display: Option<String>,
     recent_respawns: Vec<Instant>,
 }
 
 impl XwaylandSupervisor {
-    /// Start `xwayland-satellite` when `[xwayland].enabled && [xwayland].satellite`.
-    pub fn start(cfg: &XwaylandConfig, wayland_display: &str) -> Option<Self> {
+    /// Reserve an X11 display (`DISPLAY=:N`) and watch its pre-bound X11 sockets in `calloop`
+    /// without eagerly spawning `xwayland-satellite`.
+    pub fn start<B: BackendOps + 'static>(
+        cfg: &XwaylandConfig,
+        loop_handle: &LoopHandle<'static, KansoState<B>>,
+    ) -> Option<Self> {
         if !cfg.enabled || !cfg.satellite {
             return None;
         }
+        if !binary_available(&cfg.binary) {
+            warn!(
+                binary = %cfg.binary,
+                "xwayland-satellite binary not found in PATH; X11 bridge disabled"
+            );
+            return None;
+        }
 
-        let (child, display) = Self::spawn_process(cfg, wayland_display)?;
+        let reserved = reserve_x11_display_in(
+            Path::new("/tmp"),
+            Path::new("/tmp/.X11-unix"),
+            0..=MAX_DISPLAY_NUM,
+            true,
+        )?;
+        let display_name = reserved.display.clone();
+        let mut listener_tokens = Vec::with_capacity(reserved.listeners.len());
+
+        for (idx, listener) in reserved.listeners.iter().enumerate() {
+            let source = Generic::new(Arc::clone(listener), Interest::READ, Mode::Level);
+            match loop_handle.insert_source(source, move |_, _, state| {
+                Ok(state.on_xwayland_socket_ready(idx))
+            }) {
+                Ok(tok) => listener_tokens.push(tok),
+                Err(err) => {
+                    warn!(
+                        display = %display_name,
+                        error = %err,
+                        "failed registering X11 activation listener"
+                    );
+                    for tok in listener_tokens {
+                        loop_handle.remove(tok);
+                    }
+                    return None;
+                }
+            }
+        }
+
+        info!(
+            display = %display_name,
+            binary = %cfg.binary,
+            listeners = reserved.listeners.len(),
+            "armed lazy socket-activated xwayland-satellite"
+        );
+
         Some(Self {
-            child: Some(child),
-            display: Some(display),
+            reserved: Some(reserved),
+            listener_tokens,
+            child: None,
             recent_respawns: Vec::new(),
         })
     }
 
-    fn spawn_process(cfg: &XwaylandConfig, wayland_display: &str) -> Option<(Child, String)> {
-        let display_num = find_available_x11_display()?;
-        let display_str = format!(":{display_num}");
-        let sock_path = format!("/tmp/.X11-unix/X{display_num}");
+    /// Returns the reserved X11 `DISPLAY` string (e.g. `":0"`), if configured.
+    pub fn display_name(&self) -> Option<&str> {
+        self.reserved.as_ref().map(|r| r.display.as_str())
+    }
+
+    /// Returns the OS process ID of the supervised `xwayland-satellite` child, if currently running.
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
+    }
+
+    /// Invoked when a client connects to one of the pre-bound X11 listeners.
+    pub(crate) fn on_socket_ready<B: BackendOps + 'static>(
+        &mut self,
+        active_idx: usize,
+        cfg: &XwaylandConfig,
+        display_handle: &DisplayHandle,
+        loop_handle: &LoopHandle<'static, KansoState<B>>,
+    ) -> PostAction {
+        for (idx, tok) in self.listener_tokens.iter().enumerate() {
+            if idx != active_idx {
+                let _ = loop_handle.disable(tok);
+            }
+        }
+
+        if !cfg.enabled || !cfg.satellite {
+            return PostAction::Disable;
+        }
+
+        if !self.is_child_running() {
+            let _ = self.spawn_with_rate_limit(cfg, display_handle);
+        }
+
+        // Keep listener sources disabled while xwayland-satellite owns accepting X11 connections;
+        // SIGCHLD `reap_and_rearm` will re-enable them if xwayland-satellite ever exits.
+        PostAction::Disable
+    }
+
+    /// Reap an exited `xwayland-satellite` child on `SIGCHLD` and re-arm X11 socket activation.
+    pub fn reap_and_rearm<B: BackendOps + 'static>(
+        &mut self,
+        loop_handle: &LoopHandle<'static, KansoState<B>>,
+    ) {
+        let Some(ref mut child) = self.child else {
+            return;
+        };
+        match child.try_wait() {
+            Ok(None) => return,
+            Ok(Some(status)) => {
+                warn!(
+                    ?status,
+                    display = ?self.display_name(),
+                    "xwayland-satellite exited; re-arming X11 socket activation"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    display = ?self.display_name(),
+                    "failed polling xwayland-satellite exit status"
+                );
+            }
+        }
+        self.child = None;
+
+        if !self.rate_limit_exhausted() {
+            for tok in &self.listener_tokens {
+                let _ = loop_handle.enable(tok);
+            }
+        }
+    }
+
+    fn is_child_running(&mut self) -> bool {
+        let Some(ref mut child) = self.child else {
+            return false;
+        };
+        match child.try_wait() {
+            Ok(None) => true,
+            Ok(Some(status)) => {
+                warn!(?status, display = ?self.display_name(), "xwayland-satellite exited");
+                self.child = None;
+                false
+            }
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    display = ?self.display_name(),
+                    "failed polling xwayland-satellite status"
+                );
+                self.child = None;
+                false
+            }
+        }
+    }
+
+    fn rate_limit_exhausted(&mut self) -> bool {
+        let now = Instant::now();
+        self.recent_respawns
+            .retain(|ts| now.duration_since(*ts) < RESPAWN_WINDOW);
+        self.recent_respawns.len() >= MAX_RESPAWNS_IN_WINDOW
+    }
+
+    fn spawn_with_rate_limit(
+        &mut self,
+        cfg: &XwaylandConfig,
+        display_handle: &DisplayHandle,
+    ) -> bool {
+        if self.rate_limit_exhausted() {
+            warn!(
+                limit = MAX_RESPAWNS_IN_WINDOW,
+                window_secs = RESPAWN_WINDOW.as_secs(),
+                "xwayland-satellite respawn rate limit reached; backing off"
+            );
+            return false;
+        }
+        self.recent_respawns.push(Instant::now());
+
+        let Some(ref reserved) = self.reserved else {
+            return false;
+        };
+        if reserved.listeners.is_empty() {
+            return false;
+        }
+
+        let (server_stream, client_stream) = match UnixStream::pair() {
+            Ok(pair) => pair,
+            Err(err) => {
+                warn!(error = %err, "failed creating Wayland socketpair for xwayland-satellite");
+                return false;
+            }
+        };
+
+        if let Err(err) =
+            display_handle.insert_client(server_stream, Arc::new(ClientState::xwayland()))
+        {
+            warn!(error = %err, "failed inserting xwayland-satellite Wayland client");
+            return false;
+        }
+
+        let wayland_fd = client_stream.as_raw_fd();
+        let listen_fds: Vec<RawFd> = reserved.listeners.iter().map(|l| l.as_raw_fd()).collect();
+        let passed_fds: Vec<RawFd> = std::iter::once(wayland_fd)
+            .chain(listen_fds.iter().copied())
+            .collect();
 
         let mut cmd = Command::new(&cfg.binary);
-        cmd.arg(&display_str)
-            .env("WAYLAND_DISPLAY", wayland_display)
+        cmd.arg(&reserved.display);
+        for fd in &listen_fds {
+            cmd.arg("-listenfd").arg(fd.to_string());
+        }
+        cmd.env("WAYLAND_SOCKET", wayland_fd.to_string())
+            .env_remove("WAYLAND_DISPLAY")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
+
         super::util::reset_child_signal_mask(&mut cmd);
+        // Safety: `pre_exec` runs between `fork` and `exec` while `client_stream` and
+        // `reserved.listeners` remain open in the parent; `fcntl_getfd`/`fcntl_setfd` are
+        // async-signal-safe and clear `FD_CLOEXEC` solely on the explicitly passed FDs.
+        unsafe {
+            cmd.pre_exec(move || {
+                for &raw_fd in &passed_fds {
+                    let bfd = unsafe { BorrowedFd::borrow_raw(raw_fd) };
+                    let flags = fcntl_getfd(bfd)
+                        .map_err(|err| std::io::Error::from_raw_os_error(err.raw_os_error()))?;
+                    fcntl_setfd(bfd, flags.difference(FdFlags::CLOEXEC))
+                        .map_err(|err| std::io::Error::from_raw_os_error(err.raw_os_error()))?;
+                }
+                Ok(())
+            });
+        }
 
         let mut child = match cmd.spawn() {
             Ok(child) => child,
             Err(err) => {
                 warn!(
                     binary = %cfg.binary,
+                    display = %reserved.display,
                     error = %err,
-                    "failed to spawn xwayland-satellite; X11 bridge disabled"
+                    "failed to spawn xwayland-satellite on socket activation"
                 );
-                return None;
+                return false;
             }
         };
 
+        // Close the child side of the Wayland socketpair in the parent process immediately.
+        drop(client_stream);
+
         if let Some(stderr) = child.stderr.take() {
-            let disp_tag = display_str.clone();
+            let disp_tag = reserved.display.clone();
             let _ = std::thread::Builder::new()
                 .name("kanso-xwayland-stderr".to_string())
                 .spawn(move || {
@@ -91,171 +343,51 @@ impl XwaylandSupervisor {
                 });
         }
 
-        let deadline = Instant::now() + STARTUP_WAIT_MAX;
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    warn!(
-                        display = %display_str,
-                        %status,
-                        binary = %cfg.binary,
-                        "xwayland-satellite exited prematurely during startup"
-                    );
-                    return None;
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    warn!(
-                        display = %display_str,
-                        error = %err,
-                        "failed polling xwayland-satellite startup status"
-                    );
-                    return None;
-                }
-            }
-
-            if Path::new(&sock_path).exists() {
-                info!(
-                    pid = child.id(),
-                    display = %display_str,
-                    binary = %cfg.binary,
-                    "started xwayland-satellite supervisor"
-                );
-                return Some((child, display_str));
-            }
-
-            let now = Instant::now();
-            if now >= deadline {
-                break;
-            }
-            std::thread::sleep((deadline - now).min(STARTUP_POLL_INTERVAL));
-        }
-
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                warn!(
-                    display = %display_str,
-                    %status,
-                    binary = %cfg.binary,
-                    "xwayland-satellite exited during startup wait"
-                );
-                return None;
-            }
-            Ok(None) => {}
-            Err(err) => {
-                warn!(
-                    display = %display_str,
-                    error = %err,
-                    "failed polling xwayland-satellite status after timeout"
-                );
-                return None;
-            }
-        }
-
-        if !Path::new(&sock_path).exists() {
-            debug!(
-                pid = child.id(),
-                display = %display_str,
-                sock = %sock_path,
-                "xwayland-satellite X11 socket not yet present after 500ms; proceeding"
-            );
-        }
         info!(
             pid = child.id(),
-            display = %display_str,
+            display = %reserved.display,
             binary = %cfg.binary,
-            "started xwayland-satellite supervisor"
+            "spawned lazy xwayland-satellite on first X11 connection"
         );
-        Some((child, display_str))
-    }
-
-    /// Returns the X11 `DISPLAY` string (e.g. `":0"`), if running.
-    pub fn display_name(&self) -> Option<&str> {
-        self.display.as_deref()
-    }
-
-    /// Returns the OS process ID of the supervised `xwayland-satellite` child, if running.
-    pub fn pid(&self) -> Option<u32> {
-        self.child.as_ref().map(Child::id)
-    }
-
-    /// Check whether the supervised `xwayland-satellite` child process is still alive.
-    pub fn is_alive(&mut self) -> bool {
-        let Some(child) = self.child.as_mut() else {
-            return false;
-        };
-        match child.try_wait() {
-            Ok(None) => true,
-            Ok(Some(status)) => {
-                warn!(?status, display = ?self.display, "xwayland-satellite exited");
-                self.child = None;
-                self.display = None;
-                false
-            }
-            Err(err) => {
-                warn!(error = %err, display = ?self.display, "failed polling xwayland-satellite status");
-                self.child = None;
-                self.display = None;
-                false
-            }
-        }
-    }
-
-    /// Ensure `xwayland-satellite` is running, respawning with a 5-per-60s rate limit if needed.
-    pub fn ensure_alive(&mut self, cfg: &XwaylandConfig, wayland_display: &str) -> Option<String> {
-        if !cfg.enabled || !cfg.satellite {
-            self.shutdown();
-            return None;
-        }
-        if self.is_alive() {
-            return self.display.clone();
-        }
-
-        let now = Instant::now();
-        self.recent_respawns
-            .retain(|ts| now.duration_since(*ts) < RESPAWN_WINDOW);
-        if self.recent_respawns.len() >= MAX_RESPAWNS_IN_WINDOW {
-            warn!(
-                limit = MAX_RESPAWNS_IN_WINDOW,
-                window_secs = RESPAWN_WINDOW.as_secs(),
-                "xwayland-satellite respawn rate limit reached; backing off"
-            );
-            return None;
-        }
-        self.recent_respawns.push(now);
-
-        let (child, display) = Self::spawn_process(cfg, wayland_display)?;
         self.child = Some(child);
-        self.display = Some(display.clone());
-        Some(display)
+        true
     }
 
-    /// Gracefully terminate `xwayland-satellite` and reap the child process.
-    pub fn shutdown(&mut self) {
-        let Some(mut child) = self.child.take() else {
-            self.display = None;
-            return;
-        };
-
-        let pid_raw = i32::try_from(child.id()).ok();
-        if let Some(raw) = pid_raw {
-            let _ = kill(Pid::from_raw(raw), Signal::SIGTERM);
+    /// Remove X11 activation event sources from `calloop`.
+    pub fn shutdown_sources<B: BackendOps + 'static>(
+        &mut self,
+        loop_handle: &LoopHandle<'static, KansoState<B>>,
+    ) {
+        for tok in self.listener_tokens.drain(..) {
+            loop_handle.remove(tok);
         }
+    }
 
-        match child.try_wait() {
-            Ok(Some(_)) => {}
-            _ => {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-                match child.try_wait() {
-                    Ok(Some(_)) => {}
-                    _ => {
-                        let _ = child.kill();
-                        let _ = child.wait();
+    /// Gracefully terminate `xwayland-satellite` and clean up pre-bound X11 socket/lock files.
+    pub fn shutdown(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let pid_raw = i32::try_from(child.id()).ok();
+            if let Some(raw) = pid_raw {
+                let _ = kill(Pid::from_raw(raw), Signal::SIGTERM);
+            }
+
+            match child.try_wait() {
+                Ok(Some(_)) => {}
+                _ => {
+                    std::thread::sleep(Duration::from_millis(50));
+                    match child.try_wait() {
+                        Ok(Some(_)) => {}
+                        _ => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                        }
                     }
                 }
             }
         }
-        self.display = None;
+        if let Some(mut reserved) = self.reserved.take() {
+            reserved.cleanup_files();
+        }
     }
 }
 
@@ -265,49 +397,195 @@ impl Drop for XwaylandSupervisor {
     }
 }
 
-fn find_available_x11_display() -> Option<u32> {
-    for n in 0..=32u32 {
-        let sock_path = format!("/tmp/.X11-unix/X{n}");
-        let lock_path = format!("/tmp/.X{n}-lock");
-        if !Path::new(&sock_path).exists() && !Path::new(&lock_path).exists() {
-            return Some(n);
-        }
+fn binary_available(binary: &str) -> bool {
+    if binary.contains('/') {
+        return Path::new(binary).is_file();
     }
-    warn!("no free X11 display numbers in :0..=:32 for xwayland-satellite");
+    env::var_os("PATH")
+        .is_some_and(|path| env::split_paths(&path).any(|dir| dir.join(binary).is_file()))
+}
+
+#[cfg(target_os = "linux")]
+fn bind_abstract_x11_socket(display_num: u32) -> std::io::Result<UnixListener> {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::SocketAddr;
+
+    let name = format!("/tmp/.X11-unix/X{display_num}");
+    let addr = SocketAddr::from_abstract_name(name.as_bytes())?;
+    let listener = UnixListener::bind_addr(&addr)?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn bind_abstract_x11_socket(_display_num: u32) -> std::io::Result<UnixListener> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "abstract Unix sockets require Linux",
+    ))
+}
+
+fn ensure_x11_socket_dir(socket_dir: &Path) -> std::io::Result<()> {
+    if socket_dir.exists() {
+        return Ok(());
+    }
+    fs::create_dir_all(socket_dir)?;
+    let _ = fs::set_permissions(socket_dir, fs::Permissions::from_mode(0o1777));
+    Ok(())
+}
+
+fn try_create_x11_lockfile(lock_path: &Path) -> std::io::Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o444)
+        .open(lock_path)?;
+    writeln!(file, "{:10}", std::process::id())?;
+    Ok(())
+}
+
+fn reserve_x11_display_in(
+    base_tmp: &Path,
+    socket_dir: &Path,
+    range: std::ops::RangeInclusive<u32>,
+    bind_abstract: bool,
+) -> Option<ReservedX11Display> {
+    if let Err(err) = ensure_x11_socket_dir(socket_dir) {
+        warn!(dir = %socket_dir.display(), error = %err, "failed preparing X11 socket directory");
+        return None;
+    }
+
+    for n in range {
+        let lock_path = base_tmp.join(format!(".X{n}-lock"));
+        let fs_socket_path = socket_dir.join(format!("X{n}"));
+        if fs_socket_path.exists() {
+            continue;
+        }
+        if try_create_x11_lockfile(&lock_path).is_err() {
+            continue;
+        }
+
+        let mut listeners = Vec::new();
+        let fs_listener = match UnixListener::bind(&fs_socket_path)
+            .and_then(|l| l.set_nonblocking(true).map(|()| l))
+        {
+            Ok(l) => Arc::new(l),
+            Err(_) => {
+                let _ = fs::remove_file(&fs_socket_path);
+                let _ = fs::remove_file(&lock_path);
+                continue;
+            }
+        };
+        listeners.push(fs_listener);
+
+        if bind_abstract {
+            match bind_abstract_x11_socket(n) {
+                Ok(abs_listener) => listeners.push(Arc::new(abs_listener)),
+                Err(_) => {
+                    listeners.clear();
+                    let _ = fs::remove_file(&fs_socket_path);
+                    let _ = fs::remove_file(&lock_path);
+                    continue;
+                }
+            }
+        }
+
+        return Some(ReservedX11Display {
+            display_num: n,
+            display: format!(":{n}"),
+            lock_path,
+            fs_socket_path,
+            listeners,
+        });
+    }
+
+    warn!("no free X11 display numbers available for xwayland-satellite");
     None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TestTempDir(PathBuf);
+
+    impl TestTempDir {
+        fn new(prefix: &str) -> Self {
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let path = env::temp_dir().join(format!("{prefix}{}-{id}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
-    fn disabled_config_returns_none() {
+    fn disabled_config_skips_xwayland_setup() {
         let cfg = XwaylandConfig {
             enabled: false,
             satellite: true,
             binary: "xwayland-satellite".to_string(),
         };
-        assert!(XwaylandSupervisor::start(&cfg, "wayland-0").is_none());
+        let event_loop: smithay::reexports::calloop::EventLoop<
+            'static,
+            KansoState<crate::compositor::backend::headless::HeadlessBackend>,
+        > = smithay::reexports::calloop::EventLoop::try_new().unwrap();
+        assert!(XwaylandSupervisor::start(&cfg, &event_loop.handle()).is_none());
     }
 
     #[test]
-    fn ensure_alive_respects_respawn_backoff() {
-        let cfg = XwaylandConfig {
-            enabled: true,
-            satellite: true,
-            binary: "kanso-nonexistent-xwayland-binary-for-test".to_string(),
-        };
+    fn reserve_x11_display_creates_lockfile_skips_occupied_and_cleans_on_drop() {
+        let tmp = TestTempDir::new("kanso-x11-");
+        let sock_dir = tmp.path().join(".X11-unix");
+
+        // Pre-occupy display :0 with an existing lockfile.
+        fs::write(tmp.path().join(".X0-lock"), "     12345\n").unwrap();
+
+        let first = reserve_x11_display_in(tmp.path(), &sock_dir, 0..=4, false).unwrap();
+        assert_eq!(first.display_num, 1);
+        assert_eq!(first.display, ":1");
+        assert!(tmp.path().join(".X1-lock").exists());
+        assert!(sock_dir.join("X1").exists());
+        let lock_body = fs::read_to_string(tmp.path().join(".X1-lock")).unwrap();
+        assert_eq!(lock_body.trim(), std::process::id().to_string());
+
+        // Second reservation must skip :0 and :1 cleanly via O_CREAT|O_EXCL.
+        let second = reserve_x11_display_in(tmp.path(), &sock_dir, 0..=4, false).unwrap();
+        assert_eq!(second.display_num, 2);
+        assert_eq!(second.display, ":2");
+
+        drop(first);
+        assert!(!tmp.path().join(".X1-lock").exists());
+        assert!(!sock_dir.join("X1").exists());
+        drop(second);
+        assert!(!tmp.path().join(".X2-lock").exists());
+        assert!(!sock_dir.join("X2").exists());
+    }
+
+    #[test]
+    fn socket_activation_respects_respawn_backoff() {
         let mut sup = XwaylandSupervisor {
+            reserved: None,
+            listener_tokens: Vec::new(),
             child: None,
-            display: None,
             recent_respawns: Vec::new(),
         };
         for _ in 0..MAX_RESPAWNS_IN_WINDOW {
-            assert!(sup.ensure_alive(&cfg, "wayland-0").is_none());
+            assert!(!sup.rate_limit_exhausted());
+            sup.recent_respawns.push(Instant::now());
         }
-        assert_eq!(sup.recent_respawns.len(), MAX_RESPAWNS_IN_WINDOW);
-        assert!(sup.ensure_alive(&cfg, "wayland-0").is_none());
-        assert_eq!(sup.recent_respawns.len(), MAX_RESPAWNS_IN_WINDOW);
+        assert!(sup.rate_limit_exhausted());
     }
 }

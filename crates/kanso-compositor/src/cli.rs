@@ -1,11 +1,10 @@
 use std::fmt::Write as _;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use kanso_config::{format_errors, load_and_validate};
-use kanso_ipc::{format_response, IpcClient, MsgArgs, MsgCommand, Response};
+use kanso_ipc::MsgArgs;
 use serde::Serialize;
 
 use crate::config_path::resolve_config_path;
@@ -118,80 +117,7 @@ pub fn validate_target_path(cli_config: Option<&Path>, positional: Option<&Path>
 
 /// Execute `kanso msg`.
 pub fn run_msg(args: MsgArgs) -> ExitCode {
-    let socket_path = args
-        .socket
-        .clone()
-        .unwrap_or_else(kanso_ipc::default_socket_path);
-
-    let mut client = match IpcClient::connect(&socket_path) {
-        Ok(c) => c,
-        Err(err) => {
-            eprintln!("error: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    if matches!(args.command, MsgCommand::Subscribe) {
-        let stream = match client.subscribe() {
-            Ok(s) => s,
-            Err(err) => {
-                eprintln!("error: {err}");
-                return ExitCode::FAILURE;
-            }
-        };
-
-        let mut stdout = std::io::stdout().lock();
-        for item in stream {
-            match item {
-                Ok(event) => match serde_json::to_string(&event) {
-                    Ok(line) => {
-                        if let Err(err) = writeln!(stdout, "{line}") {
-                            eprintln!("error: failed writing event to stdout: {err}");
-                            return ExitCode::FAILURE;
-                        }
-                        if let Err(err) = stdout.flush() {
-                            eprintln!("error: failed flushing stdout: {err}");
-                            return ExitCode::FAILURE;
-                        }
-                    }
-                    Err(err) => {
-                        eprintln!("error: failed serializing event: {err}");
-                        return ExitCode::FAILURE;
-                    }
-                },
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            }
-        }
-        return ExitCode::SUCCESS;
-    }
-
-    let request = args.to_request();
-    let response = match client.send(&request) {
-        Ok(resp) => resp,
-        Err(err) => {
-            eprintln!("error: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    match format_response(&response, args.json) {
-        Ok(formatted) => {
-            if matches!(response, Response::Error { .. }) {
-                eprintln!("{formatted}");
-                ExitCode::FAILURE
-            } else {
-                println!("{formatted}");
-                ExitCode::SUCCESS
-            }
-        }
-        Err(err) => {
-            eprintln!("error: {err}");
-            ExitCode::FAILURE
-        }
-    }
+    kanso_ipc::run_msg(args)
 }
 
 /// Execute `kanso launcher`.

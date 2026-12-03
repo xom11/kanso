@@ -55,6 +55,10 @@ in
       "kanso-compositor"
       "--bin"
       "kanso"
+      "-p"
+      "kanso-ipc"
+      "--bin"
+      "kanso-msg"
     ];
 
     # Linux compositor and integration tests run explicitly in CI via `kanso-tests`.
@@ -85,15 +89,7 @@ in
 
     env =
       {
-        # Ensure libEGL and libwayland-client remain linked for dlopen() discovery without wrapping LD_LIBRARY_PATH.
-        RUSTFLAGS = toString (
-          map (arg: "-C link-arg=" + arg) [
-            "-Wl,--push-state,--no-as-needed"
-            "-lEGL"
-            "-lwayland-client"
-            "-Wl,--pop-state"
-          ]
-        );
+        KANSO_LINK_EGL_WAYLAND = "1";
       }
       // lib.optionalAttrs (gitRev != null) {
         KANSO_GIT_REV = gitRev;
@@ -103,6 +99,7 @@ in
       wrapperBins = [dbus] ++ lib.optional (withXwaylandSatellite && xwayland-satellite != null) xwayland-satellite;
     in ''
       wrapProgram "$out/bin/kanso" \
+        --run 'if [ "''${1-}" = "msg" ]; then shift; exec "'"$out"'/bin/kanso-msg" "$@"; fi' \
         --suffix PATH : "${lib.makeBinPath wrapperBins}"
 
       mkdir -p "$out/share/wayland-sessions" "$out/share/xdg-desktop-portal"

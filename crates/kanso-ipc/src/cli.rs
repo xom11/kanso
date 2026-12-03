@@ -1,10 +1,13 @@
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::PathBuf;
+use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
 
+use crate::client::IpcClient;
 use crate::protocol::{Request, Response};
-use crate::socket::IpcError;
+use crate::socket::{default_socket_path, IpcError};
 
 /// CLI arguments for `kanso msg <subcommand>`.
 #[derive(Debug, Clone, PartialEq, Eq, Parser)]
@@ -26,6 +29,32 @@ impl MsgArgs {
     /// Convert the parsed CLI arguments into an IPC [`Request`].
     pub fn to_request(&self) -> Request {
         self.command.clone().into_request()
+    }
+
+    /// Build a standalone [`clap::Command`] configured for the `kanso-msg` binary.
+    pub fn standalone_command() -> clap::Command {
+        Self::command()
+            .name("kanso-msg")
+            .bin_name("kanso-msg")
+            .version(env!("CARGO_PKG_VERSION"))
+    }
+
+    /// Parse standalone `kanso-msg` arguments from an explicit argv iterator.
+    pub fn try_parse_standalone_from<I, T>(itr: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        let matches = Self::standalone_command().try_get_matches_from(itr)?;
+        Self::from_arg_matches(&matches)
+    }
+
+    /// Parse standalone `kanso-msg` arguments from process `argv`, exiting on parse/help/version errors.
+    pub fn parse_standalone() -> Self {
+        match Self::try_parse_standalone_from(std::env::args_os()) {
+            Ok(args) => args,
+            Err(err) => err.exit(),
+        }
     }
 }
 
@@ -298,4 +327,79 @@ pub fn format_response(response: &Response, json: bool) -> Result<String, IpcErr
         }
     }
     Ok(out)
+}
+
+/// Execute `kanso msg` / standalone `kanso-msg` CLI against the compositor IPC socket.
+pub fn run_msg(args: MsgArgs) -> ExitCode {
+    let socket_path = args.socket.clone().unwrap_or_else(default_socket_path);
+
+    let mut client = match IpcClient::connect(&socket_path) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if matches!(args.command, MsgCommand::Subscribe) {
+        let stream = match client.subscribe() {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+
+        let mut stdout = std::io::stdout().lock();
+        for item in stream {
+            match item {
+                Ok(event) => match serde_json::to_string(&event) {
+                    Ok(line) => {
+                        if let Err(err) = writeln!(stdout, "{line}") {
+                            eprintln!("error: failed writing event to stdout: {err}");
+                            return ExitCode::FAILURE;
+                        }
+                        if let Err(err) = stdout.flush() {
+                            eprintln!("error: failed flushing stdout: {err}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("error: failed serializing event: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let request = args.to_request();
+    let response = match client.send(&request) {
+        Ok(resp) => resp,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match format_response(&response, args.json) {
+        Ok(formatted) => {
+            if matches!(response, Response::Error { .. }) {
+                eprintln!("{formatted}");
+                ExitCode::FAILURE
+            } else {
+                println!("{formatted}");
+                ExitCode::SUCCESS
+            }
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
 }

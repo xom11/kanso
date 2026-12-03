@@ -56,10 +56,13 @@ use tracing::{debug, error, info, warn};
 use super::{compute_frame_flags, BackendOps};
 use crate::compositor::input::apply_libinput_config;
 use crate::compositor::render::{
-    collect_output_elements, collect_pointer_and_dnd_elements_with_cache, post_repaint_output,
+    collect_output_elements, collect_pointer_and_dnd_elements_with_cache,
+    has_eligible_frame_callbacks, post_repaint_output, send_pending_frame_callbacks_output,
     take_output_presentation_feedback, CursorCache, KansoRenderElements,
 };
-use crate::compositor::screencopy::{fail_frames, fulfill_screencopy_frames_with_cache};
+use crate::compositor::screencopy::{
+    fail_frames, fulfill_screencopy_frames_with_cache, CachedScreencopyTarget,
+};
 use crate::compositor::state::{build_output_from_snapshot, KansoState, ManagedOutput};
 use crate::compositor::util::convert_scale_rules;
 
@@ -86,6 +89,67 @@ struct OutputDrmKey {
     crtc: crtc::Handle,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SurfaceRedrawState {
+    Idle,
+    Queued,
+    WaitingForVBlank { redraw_needed: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScheduleAction {
+    Noop,
+    ScheduleTimer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VBlankAction {
+    BecameIdle,
+    ScheduleImmediate,
+}
+
+impl SurfaceRedrawState {
+    fn request_redraw(&mut self) -> ScheduleAction {
+        match self {
+            Self::Idle => {
+                *self = Self::Queued;
+                ScheduleAction::ScheduleTimer
+            }
+            Self::Queued => ScheduleAction::Noop,
+            Self::WaitingForVBlank { redraw_needed } => {
+                *redraw_needed = true;
+                ScheduleAction::Noop
+            }
+        }
+    }
+
+    fn mark_waiting_for_vblank(&mut self) {
+        *self = Self::WaitingForVBlank {
+            redraw_needed: false,
+        };
+    }
+
+    fn mark_idle(&mut self) {
+        *self = Self::Idle;
+    }
+
+    fn on_vblank(&mut self, allow_immediate_if_dirty: bool) -> VBlankAction {
+        let dirty = matches!(
+            self,
+            Self::WaitingForVBlank {
+                redraw_needed: true
+            } | Self::Queued
+        );
+        if dirty && allow_immediate_if_dirty {
+            *self = Self::Queued;
+            VBlankAction::ScheduleImmediate
+        } else {
+            *self = Self::Idle;
+            VBlankAction::BecameIdle
+        }
+    }
+}
+
 struct SurfaceData {
     render_node: Option<DrmNode>,
     output: Output,
@@ -95,26 +159,105 @@ struct SurfaceData {
         Option<OutputPresentationFeedback>,
         DrmDeviceFd,
     >,
-    #[allow(dead_code)]
+    screencopy_target: Option<CachedScreencopyTarget<GlesTexture>>,
     last_presentation_time: Option<Time<Monotonic>>,
     vblank_throttle_timer: Option<RegistrationToken>,
-    waiting_for_vblank: bool,
-    render_scheduled: bool,
-    redraw_pending: bool,
+    redraw_state: SurfaceRedrawState,
     consecutive_errors: u32,
+}
+
+#[allow(clippy::large_enum_variant)]
+enum DeviceControl {
+    Dormant {
+        drm: DrmDevice,
+    },
+    Active {
+        drm_output_manager: DrmOutputManager<
+            GbmAllocator<DrmDeviceFd>,
+            GbmFramebufferExporter<DrmDeviceFd>,
+            Option<OutputPresentationFeedback>,
+            DrmDeviceFd,
+        >,
+        render_node: Option<DrmNode>,
+    },
+}
+
+impl DeviceControl {
+    fn drm_device(&self) -> &DrmDevice {
+        match self {
+            Self::Dormant { drm } => drm,
+            Self::Active {
+                drm_output_manager, ..
+            } => drm_output_manager.device(),
+        }
+    }
+
+    fn render_node(&self) -> Option<DrmNode> {
+        match self {
+            Self::Dormant { .. } => None,
+            Self::Active { render_node, .. } => *render_node,
+        }
+    }
+
+    fn output_manager_mut(
+        &mut self,
+    ) -> Option<
+        &mut DrmOutputManager<
+            GbmAllocator<DrmDeviceFd>,
+            GbmFramebufferExporter<DrmDeviceFd>,
+            Option<OutputPresentationFeedback>,
+            DrmDeviceFd,
+        >,
+    > {
+        match self {
+            Self::Dormant { .. } => None,
+            Self::Active {
+                drm_output_manager, ..
+            } => Some(drm_output_manager),
+        }
+    }
+
+    fn pause(&mut self) {
+        match self {
+            Self::Dormant { drm } => drm.pause(),
+            Self::Active {
+                drm_output_manager, ..
+            } => drm_output_manager.pause(),
+        }
+    }
+
+    fn activate(&mut self) -> std::result::Result<(), DrmError> {
+        match self {
+            Self::Dormant { drm } => drm.activate(false),
+            Self::Active {
+                drm_output_manager, ..
+            } => drm_output_manager.lock().activate(false),
+        }
+    }
 }
 
 struct DeviceBackendData {
     surfaces: HashMap<crtc::Handle, SurfaceData>,
-    drm_output_manager: DrmOutputManager<
-        GbmAllocator<DrmDeviceFd>,
-        GbmFramebufferExporter<DrmDeviceFd>,
-        Option<OutputPresentationFeedback>,
-        DrmDeviceFd,
-    >,
+    control: DeviceControl,
     drm_scanner: DrmScanner,
-    render_node: Option<DrmNode>,
     registration_token: RegistrationToken,
+}
+
+fn is_primary_gpu_node(primary_gpu: DrmNode, node: DrmNode) -> bool {
+    if node == primary_gpu {
+        return true;
+    }
+    if node
+        .node_with_type(NodeType::Render)
+        .and_then(Result::ok)
+        .is_some_and(|rn| rn == primary_gpu)
+    {
+        return true;
+    }
+    primary_gpu
+        .node_with_type(NodeType::Primary)
+        .and_then(Result::ok)
+        .is_some_and(|pn| pn == node)
 }
 
 pub struct DrmBackend {
@@ -141,15 +284,13 @@ impl DrmBackend {
             return;
         };
 
-        surface.redraw_pending = true;
-        if surface.waiting_for_vblank || surface.render_scheduled {
+        if matches!(surface.redraw_state.request_redraw(), ScheduleAction::Noop) {
             return;
         }
 
         if let Some(tok) = surface.vblank_throttle_timer.take() {
             self.loop_handle.remove(tok);
         }
-        surface.render_scheduled = true;
         match self
             .loop_handle
             .insert_source(Timer::immediate(), move |_, _, state| {
@@ -160,7 +301,7 @@ impl DrmBackend {
                 surface.vblank_throttle_timer = Some(tok);
             }
             Err(err) => {
-                surface.render_scheduled = false;
+                surface.redraw_state.mark_idle();
                 warn!(?node, ?crtc, error = %err, "failed scheduling immediate DRM render");
             }
         }
@@ -185,6 +326,7 @@ fn schedule_error_recovery(
     crtc: crtc::Handle,
 ) {
     if surface.consecutive_errors >= MAX_CONSECUTIVE_RENDER_ERRORS {
+        surface.redraw_state.mark_idle();
         warn!(
             ?node,
             ?crtc,
@@ -197,7 +339,7 @@ fn schedule_error_recovery(
     if let Some(tok) = surface.vblank_throttle_timer.take() {
         loop_handle.remove(tok);
     }
-    surface.render_scheduled = true;
+    surface.redraw_state = SurfaceRedrawState::Queued;
     match loop_handle.insert_source(
         Timer::from_duration(ERROR_RECOVERY_DELAY),
         move |_, _, state| {
@@ -209,7 +351,7 @@ fn schedule_error_recovery(
             surface.vblank_throttle_timer = Some(tok);
         }
         Err(err) => {
-            surface.render_scheduled = false;
+            surface.redraw_state.mark_idle();
             warn!(?node, ?crtc, error = %err, "failed scheduling DRM error recovery timer");
         }
     }
@@ -232,16 +374,14 @@ impl BackendOps for DrmBackend {
                         if let Some(tok) = surface.vblank_throttle_timer.take() {
                             self.loop_handle.remove(tok);
                         }
-                        surface.render_scheduled = false;
-                        surface.waiting_for_vblank = false;
+                        surface.redraw_state.mark_idle();
                         surface.consecutive_errors = 0;
                         if !enabled {
-                            surface.redraw_pending = false;
+                            surface.screencopy_target = None;
                             // Clear DRM CRTC state without unmapping Output or removing wl_output.
                             let _ = surface.drm_output.with_compositor(|c| c.clear());
                         } else {
                             surface.drm_output.reset_buffers();
-                            surface.redraw_pending = true;
                         }
                     }
                 }
@@ -283,8 +423,7 @@ impl BackendOps for DrmBackend {
                                 if let Some(tok) = surface.vblank_throttle_timer.take() {
                                     self.loop_handle.remove(tok);
                                 }
-                                surface.render_scheduled = false;
-                                surface.waiting_for_vblank = false;
+                                surface.redraw_state.mark_idle();
                                 surface.consecutive_errors = 0;
                                 surface.drm_output.reset_buffers();
                                 reenabled.push((key.device_id, key.crtc));
@@ -303,9 +442,8 @@ impl BackendOps for DrmBackend {
                             if let Some(tok) = surface.vblank_throttle_timer.take() {
                                 self.loop_handle.remove(tok);
                             }
-                            surface.waiting_for_vblank = false;
-                            surface.render_scheduled = false;
-                            surface.redraw_pending = false;
+                            surface.redraw_state.mark_idle();
+                            surface.screencopy_target = None;
                             let _ = surface.drm_output.with_compositor(|c| c.clear());
                         }
                     }
@@ -342,6 +480,12 @@ impl BackendOps for DrmBackend {
 
     fn request_redraw(&mut self) {
         self.schedule_render_all();
+    }
+
+    fn request_redraw_output(&mut self, output: &Output) {
+        if let Some(key) = output.user_data().get::<OutputDrmKey>().copied() {
+            self.schedule_render(key.device_id, key.crtc);
+        }
     }
 
     fn change_vt(&mut self, vt: i32) {
@@ -559,7 +703,7 @@ pub fn run(
                 libinput_context.suspend();
                 info!("session paused");
                 for dev in data.backend.backends.values_mut() {
-                    dev.drm_output_manager.pause();
+                    dev.control.pause();
                 }
             }
             SessionEvent::ActivateSession => {
@@ -569,15 +713,14 @@ pub fn run(
                 }
                 let loop_h = data.handle.clone();
                 for dev in data.backend.backends.values_mut() {
-                    if let Err(err) = dev.drm_output_manager.lock().activate(false) {
+                    if let Err(err) = dev.control.activate() {
                         warn!(error = %err, "failed activating DRM device");
                     }
                     for surface in dev.surfaces.values_mut() {
                         if let Some(tok) = surface.vblank_throttle_timer.take() {
                             loop_h.remove(tok);
                         }
-                        surface.waiting_for_vblank = false;
-                        surface.render_scheduled = false;
+                        surface.redraw_state.mark_idle();
                         surface.consecutive_errors = 0;
                         surface.drm_output.reset_buffers();
                     }
@@ -665,7 +808,7 @@ pub fn run(
             primary_card_node.or_else(|| state.backend.backends.keys().next().copied())
         {
             if let Some(dev) = state.backend.backends.get(&primary_card) {
-                let import_fd = dev.drm_output_manager.device().device_fd().clone();
+                let import_fd = dev.control.drm_device().device_fd().clone();
                 if supports_syncobj_eventfd(&import_fd) {
                     let syncobj =
                         DrmSyncobjState::new::<KansoState<DrmBackend>>(&display_handle, import_fd);
@@ -740,6 +883,99 @@ pub fn run(
     Ok(())
 }
 
+fn build_active_device_control(
+    backend: &mut DrmBackend,
+    node: DrmNode,
+    drm: DrmDevice,
+) -> std::result::Result<DeviceControl, (DrmDevice, anyhow::Error)> {
+    let drm_fd = drm.device_fd().clone();
+    let gbm = match GbmDevice::new(drm_fd) {
+        Ok(g) => g,
+        Err(err) => return Err((drm, anyhow!("GbmDevice::new failed: {err}"))),
+    };
+
+    let render_node = (|| -> Result<DrmNode, egl::Error> {
+        let egl_display = unsafe { EGLDisplay::new(gbm.clone())? };
+        let egl_device = EGLDevice::device_for_display(&egl_display)?;
+        if egl_device.is_software() {
+            return Ok(backend.primary_gpu);
+        }
+        let r_node = egl_device
+            .try_get_render_node()
+            .ok()
+            .flatten()
+            .unwrap_or(node);
+        backend.gpus.as_mut().add_node(r_node, gbm.clone())?;
+        Ok(r_node)
+    })()
+    .ok();
+
+    let allocator = if render_node.is_some() {
+        GbmAllocator::new(
+            gbm.clone(),
+            GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
+        )
+    } else if let Some(existing_alloc) = backend
+        .backends
+        .get(&backend.primary_gpu)
+        .or_else(|| {
+            backend
+                .backends
+                .values()
+                .find(|b| b.control.render_node() == Some(backend.primary_gpu))
+        })
+        .and_then(|b| match &b.control {
+            DeviceControl::Active {
+                drm_output_manager, ..
+            } => Some(drm_output_manager.allocator().clone()),
+            DeviceControl::Dormant { .. } => None,
+        })
+    {
+        existing_alloc
+    } else {
+        return Err((
+            drm,
+            anyhow!("no render GPU allocator available for secondary card"),
+        ));
+    };
+
+    let exporter = GbmFramebufferExporter::new(gbm.clone(), render_node.into());
+    let renderer_key = render_node.unwrap_or(backend.primary_gpu);
+    let render_formats = backend
+        .gpus
+        .single_renderer(&renderer_key)
+        .map(|mut r| {
+            r.as_mut()
+                .egl_context()
+                .dmabuf_render_formats()
+                .iter()
+                .filter(|fmt| render_node.is_some() || fmt.modifier == Modifier::Linear)
+                .copied()
+                .collect::<FormatSet>()
+        })
+        .unwrap_or_default();
+
+    let cursor_gbm = if backend.hardware_cfg.hardware_cursors {
+        Some(gbm)
+    } else {
+        None
+    };
+
+    let drm_output_manager = DrmOutputManager::new(
+        drm,
+        allocator,
+        exporter,
+        cursor_gbm,
+        SUPPORTED_FORMATS.iter().copied(),
+        render_formats,
+    );
+
+    Ok(DeviceControl::Active {
+        drm_output_manager,
+        render_node,
+    })
+}
+
 impl KansoState<DrmBackend> {
     fn drm_device_added(&mut self, node: DrmNode, path: &Path) -> Result<()> {
         if self.backend.backends.contains_key(&node) {
@@ -756,9 +992,8 @@ impl KansoState<DrmBackend> {
             .map_err(|err| anyhow!("session.open failed: {err}"))?;
         let drm_fd = DrmDeviceFd::new(DeviceFd::from(fd));
 
-        let (drm, notifier) = DrmDevice::new(drm_fd.clone(), true)
-            .map_err(|err| anyhow!("DrmDevice::new failed: {err}"))?;
-        let gbm = GbmDevice::new(drm_fd).map_err(|err| anyhow!("GbmDevice::new failed: {err}"))?;
+        let (drm, notifier) =
+            DrmDevice::new(drm_fd, true).map_err(|err| anyhow!("DrmDevice::new failed: {err}"))?;
 
         let registration_token = self
             .handle
@@ -772,84 +1007,28 @@ impl KansoState<DrmBackend> {
             })
             .map_err(|err| anyhow!("failed inserting DRM notifier: {err}"))?;
 
-        let render_node = (|| -> Result<DrmNode, egl::Error> {
-            let egl_display = unsafe { EGLDisplay::new(gbm.clone())? };
-            let egl_device = EGLDevice::device_for_display(&egl_display)?;
-            if egl_device.is_software() {
-                return Ok(self.backend.primary_gpu);
+        let control = if is_primary_gpu_node(self.backend.primary_gpu, node) {
+            match build_active_device_control(&mut self.backend, node, drm) {
+                Ok(ctrl) => ctrl,
+                Err((_drm, err)) => {
+                    self.handle.remove(registration_token);
+                    return Err(err);
+                }
             }
-            let r_node = egl_device
-                .try_get_render_node()
-                .ok()
-                .flatten()
-                .unwrap_or(node);
-            self.backend.gpus.as_mut().add_node(r_node, gbm.clone())?;
-            Ok(r_node)
-        })()
-        .ok();
-
-        let allocator = if render_node.is_some() {
-            GbmAllocator::new(
-                gbm.clone(),
-                GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
-            )
-        } else if let Some(existing) = self
-            .backend
-            .backends
-            .get(&self.backend.primary_gpu)
-            .or_else(|| {
-                self.backend
-                    .backends
-                    .values()
-                    .find(|b| b.render_node == Some(self.backend.primary_gpu))
-            })
-        {
-            existing.drm_output_manager.allocator().clone()
         } else {
-            return Err(anyhow!(
-                "no render GPU allocator available for secondary card"
-            ));
+            debug!(
+                ?node,
+                "keeping secondary DRM card dormant until a connector attaches"
+            );
+            DeviceControl::Dormant { drm }
         };
-
-        let exporter = GbmFramebufferExporter::new(gbm.clone(), render_node.into());
-        let renderer_key = render_node.unwrap_or(self.backend.primary_gpu);
-        let render_formats = self
-            .backend
-            .gpus
-            .single_renderer(&renderer_key)
-            .map(|mut r| {
-                r.as_mut()
-                    .egl_context()
-                    .dmabuf_render_formats()
-                    .iter()
-                    .filter(|fmt| render_node.is_some() || fmt.modifier == Modifier::Linear)
-                    .copied()
-                    .collect::<FormatSet>()
-            })
-            .unwrap_or_default();
-
-        let cursor_gbm = if self.backend.hardware_cfg.hardware_cursors {
-            Some(gbm)
-        } else {
-            None
-        };
-
-        let drm_output_manager = DrmOutputManager::new(
-            drm,
-            allocator,
-            exporter,
-            cursor_gbm,
-            SUPPORTED_FORMATS.iter().copied(),
-            render_formats,
-        );
 
         self.backend.backends.insert(
             node,
             DeviceBackendData {
                 surfaces: HashMap::new(),
-                drm_output_manager,
+                control,
                 drm_scanner: DrmScanner::new(),
-                render_node,
                 registration_token,
             },
         );
@@ -858,14 +1037,53 @@ impl KansoState<DrmBackend> {
         Ok(())
     }
 
+    fn ensure_drm_device_active(&mut self, node: DrmNode) -> Result<()> {
+        let is_dormant = self
+            .backend
+            .backends
+            .get(&node)
+            .is_some_and(|d| matches!(d.control, DeviceControl::Dormant { .. }));
+        if !is_dormant {
+            return Ok(());
+        }
+
+        let Some(mut dev) = self.backend.backends.remove(&node) else {
+            return Err(anyhow!("DRM device missing during lazy activation"));
+        };
+
+        let result = match dev.control {
+            DeviceControl::Dormant { drm } => {
+                match build_active_device_control(&mut self.backend, node, drm) {
+                    Ok(active) => {
+                        info!(
+                            ?node,
+                            render_node = ?active.render_node(),
+                            "lazily activated secondary DRM device"
+                        );
+                        dev.control = active;
+                        Ok(())
+                    }
+                    Err((drm, err)) => {
+                        dev.control = DeviceControl::Dormant { drm };
+                        Err(err)
+                    }
+                }
+            }
+            active @ DeviceControl::Active { .. } => {
+                dev.control = active;
+                Ok(())
+            }
+        };
+
+        self.backend.backends.insert(node, dev);
+        result
+    }
+
     fn drm_device_changed(&mut self, node: DrmNode) {
         let Some(dev) = self.backend.backends.get_mut(&node) else {
             return;
         };
-        let scan = match dev
-            .drm_scanner
-            .scan_connectors(dev.drm_output_manager.device())
-        {
+        let scan = match dev.drm_scanner.scan_connectors(dev.control.drm_device()) {
             Ok(res) => res,
             Err(err) => {
                 warn!(error = %err, "failed scanning DRM connectors");
@@ -923,7 +1141,7 @@ impl KansoState<DrmBackend> {
                     self.handle.remove(tok);
                 }
             }
-            if let Some(rn) = dev.render_node {
+            if let Some(rn) = dev.control.render_node() {
                 self.backend.gpus.as_mut().remove_node(&rn);
             }
             self.handle.remove(dev.registration_token);
@@ -1000,11 +1218,25 @@ impl KansoState<DrmBackend> {
             crtc,
         });
 
+        if let Err(err) = self.ensure_drm_device_active(node) {
+            warn!(
+                ?node,
+                connector = %output_name,
+                error = %err,
+                "failed activating DRM device for connected output; skipping"
+            );
+            return;
+        }
+
         let Some(dev) = self.backend.backends.get_mut(&node) else {
             return;
         };
-        let render_node = dev.render_node.unwrap_or(self.backend.primary_gpu);
-        let drm_device = dev.drm_output_manager.device();
+        let device_render_node = dev.control.render_node();
+        let render_node = device_render_node.unwrap_or(self.backend.primary_gpu);
+        let Some(drm_output_manager) = dev.control.output_manager_mut() else {
+            return;
+        };
+        let drm_device = drm_output_manager.device();
         let Ok(mut planes) = drm_device.planes(&crtc) else {
             warn!(connector = %output_name, "failed querying DRM CRTC planes");
             return;
@@ -1023,8 +1255,7 @@ impl KansoState<DrmBackend> {
             return;
         };
 
-        let drm_output = match dev
-            .drm_output_manager
+        let drm_output = match drm_output_manager
             .lock()
             .initialize_output::<DrmRenderer<'_>, KansoRenderElements<DrmRenderer<'_>>>(
                 crtc,
@@ -1042,34 +1273,24 @@ impl KansoState<DrmBackend> {
             }
         };
 
-        let global = if decision.enabled {
-            let g = output.create_global::<KansoState<DrmBackend>>(&self.display_handle);
-            self.space
-                .map_output(&output, (decision.logical_x, decision.logical_y));
-            Some(g)
-        } else {
-            None
-        };
-
         dev.surfaces.insert(
             crtc,
             SurfaceData {
-                render_node: dev.render_node,
+                render_node: device_render_node,
                 output: output.clone(),
                 drm_output,
+                screencopy_target: None,
                 last_presentation_time: None,
                 vblank_throttle_timer: None,
-                waiting_for_vblank: false,
-                render_scheduled: false,
-                redraw_pending: false,
+                redraw_state: SurfaceRedrawState::Idle,
                 consecutive_errors: 0,
             },
         );
 
         self.outputs.push(ManagedOutput {
             output,
-            global,
-            enabled: decision.enabled,
+            global: None,
+            enabled: false,
             dpms_on: self.power.is_dpms_on(),
             is_internal,
             snapshot,
@@ -1083,7 +1304,6 @@ impl KansoState<DrmBackend> {
             "initialized DRM connector"
         );
 
-        self.backend.schedule_render(node, crtc);
         self.ipc.broadcast_event(&Event::OutputHotplugged {
             name: output_name.clone(),
             is_internal,
@@ -1145,7 +1365,6 @@ impl KansoState<DrmBackend> {
         crtc: crtc::Handle,
         metadata: &mut Option<DrmEventMetadata>,
     ) {
-        let primary_gpu = self.backend.primary_gpu;
         let backends = &mut self.backend.backends;
         let loop_handle = &self.backend.loop_handle;
         let Some(dev) = backends.get_mut(&dev_id) else {
@@ -1157,13 +1376,13 @@ impl KansoState<DrmBackend> {
         if let Some(tok) = surface.vblank_throttle_timer.take() {
             loop_handle.remove(tok);
         }
-        surface.waiting_for_vblank = false;
 
         let output = surface.output.clone();
         let Some(frame_duration) = output
             .current_mode()
             .map(|m| Duration::from_secs_f64(1_000.0 / m.refresh as f64))
         else {
+            surface.redraw_state.mark_idle();
             return;
         };
 
@@ -1189,7 +1408,7 @@ impl KansoState<DrmBackend> {
             .drm_output
             .frame_submitted()
             .map_err(Into::<SwapBuffersError>::into);
-        let reschedule = match submit_res {
+        let allow_reschedule = match submit_res {
             Ok(user_data) => {
                 if let Some(mut feedback) = user_data.flatten() {
                     feedback.presented(clock, Refresh::fixed(frame_duration), seq as u64, flags);
@@ -1207,32 +1426,27 @@ impl KansoState<DrmBackend> {
             }
         };
 
-        if reschedule {
-            let next_target = clock + frame_duration;
-            let delay = Duration::from_secs_f64(frame_duration.as_secs_f64() * 0.6);
-            let same_gpu = surface.render_node.unwrap_or(primary_gpu) == primary_gpu;
-            let timer = if same_gpu {
-                Timer::from_duration(delay)
-            } else {
-                Timer::immediate()
-            };
-            debug!(
-                ?dev_id,
-                ?crtc,
-                redraw_pending = surface.redraw_pending,
-                "scheduling post-vblank render check"
-            );
-            surface.render_scheduled = true;
-            match loop_handle.insert_source(timer, move |_, _, state| {
-                state.drm_render_surface(dev_id, crtc, next_target);
-                TimeoutAction::Drop
-            }) {
-                Ok(tok) => {
-                    surface.vblank_throttle_timer = Some(tok);
-                }
-                Err(err) => {
-                    surface.render_scheduled = false;
-                    warn!(?dev_id, ?crtc, error = %err, "failed scheduling post-vblank render");
+        match surface.redraw_state.on_vblank(allow_reschedule) {
+            VBlankAction::BecameIdle => {}
+            VBlankAction::ScheduleImmediate => {
+                let next_target = clock + frame_duration;
+                debug!(?dev_id, ?crtc, "scheduling immediate post-vblank render");
+                match loop_handle.insert_source(Timer::immediate(), move |_, _, state| {
+                    state.drm_render_surface(dev_id, crtc, next_target);
+                    TimeoutAction::Drop
+                }) {
+                    Ok(tok) => {
+                        surface.vblank_throttle_timer = Some(tok);
+                    }
+                    Err(err) => {
+                        surface.redraw_state.mark_idle();
+                        warn!(
+                            ?dev_id,
+                            ?crtc,
+                            error = %err,
+                            "failed scheduling immediate post-vblank render"
+                        );
+                    }
                 }
             }
         }
@@ -1264,8 +1478,7 @@ impl KansoState<DrmBackend> {
                 if let Some(tok) = surface.vblank_throttle_timer.take() {
                     self.backend.loop_handle.remove(tok);
                 }
-                surface.render_scheduled = false;
-                surface.redraw_pending = false;
+                surface.redraw_state.mark_idle();
             }
         }
 
@@ -1318,7 +1531,7 @@ impl KansoState<DrmBackend> {
             Err(err) => {
                 warn!(?node, ?crtc, error = %err, "DRM renderer unavailable");
                 self.screencopy_state.fail_output_frames(&output);
-                surface.waiting_for_vblank = false;
+                surface.redraw_state.mark_idle();
                 schedule_error_recovery(surface, loop_handle, node, crtc);
                 return;
             }
@@ -1357,6 +1570,7 @@ impl KansoState<DrmBackend> {
                 surface.consecutive_errors = 0;
                 let rendered = !render_frame_result.is_empty;
                 let states = render_frame_result.states;
+                let now: Duration = frame_target.into();
                 if rendered {
                     self.screencopy_state.mark_output_damaged(&output);
                     let feedback = take_output_presentation_feedback(
@@ -1368,31 +1582,82 @@ impl KansoState<DrmBackend> {
                     );
                     if let Err(err) = surface.drm_output.queue_frame(Some(feedback)) {
                         warn!(error = %err, "DRM queue_frame error");
-                        surface.waiting_for_vblank = false;
+                        surface.redraw_state.mark_idle();
                         schedule_error_recovery(surface, loop_handle, node, crtc);
                     } else {
-                        surface.waiting_for_vblank = true;
+                        surface.redraw_state.mark_waiting_for_vblank();
+                        post_repaint_output(
+                            locked,
+                            &self.outputs,
+                            &self.space,
+                            &output,
+                            now,
+                            &states,
+                        );
                     }
                 } else {
-                    surface.waiting_for_vblank = false;
+                    surface.redraw_state.mark_idle();
+                    if has_eligible_frame_callbacks(locked, &self.outputs, &self.space, &output) {
+                        let frame_duration = output
+                            .current_mode()
+                            .map(|m| Duration::from_secs_f64(1_000.0 / m.refresh.max(1) as f64))
+                            .unwrap_or_else(|| Duration::from_nanos(16_666_667));
+                        let clock_now = self.clock.now();
+                        let elapsed = surface
+                            .last_presentation_time
+                            .map_or(frame_duration, |last| {
+                                Duration::from(clock_now).saturating_sub(Duration::from(last))
+                            });
+                        if elapsed >= frame_duration {
+                            send_pending_frame_callbacks_output(
+                                locked,
+                                &self.outputs,
+                                &self.space,
+                                &output,
+                                now,
+                            );
+                            surface.last_presentation_time = Some(clock_now);
+                        } else if surface.vblank_throttle_timer.is_none() {
+                            let remaining = frame_duration - elapsed;
+                            let next_target = clock_now + remaining;
+                            surface.redraw_state = SurfaceRedrawState::Queued;
+                            match loop_handle.insert_source(
+                                Timer::from_duration(remaining),
+                                move |_, _, state| {
+                                    state.drm_render_surface(node, crtc, next_target);
+                                    TimeoutAction::Drop
+                                },
+                            ) {
+                                Ok(tok) => {
+                                    surface.vblank_throttle_timer = Some(tok);
+                                }
+                                Err(err) => {
+                                    surface.redraw_state.mark_idle();
+                                    warn!(
+                                        ?node,
+                                        ?crtc,
+                                        error = %err,
+                                        "failed scheduling paced empty-damage callback timer"
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
-
-                let now: Duration = frame_target.into();
-                post_repaint_output(locked, &self.outputs, &self.space, &output, now, &states);
             }
             Err(RenderFrameError::PrepareFrame(err)) => {
                 warn!(error = %err, "DRM prepare frame failed");
-                surface.waiting_for_vblank = false;
+                surface.redraw_state.mark_idle();
                 schedule_error_recovery(surface, loop_handle, node, crtc);
             }
             Err(RenderFrameError::RenderFrame(OutputDamageTrackerError::Rendering(err))) => {
                 warn!(error = %err, "DRM render frame failed");
-                surface.waiting_for_vblank = false;
+                surface.redraw_state.mark_idle();
                 schedule_error_recovery(surface, loop_handle, node, crtc);
             }
             Err(RenderFrameError::RenderFrame(OutputDamageTrackerError::OutputNoMode(_))) => {
                 warn!("DRM output has no mode");
-                surface.waiting_for_vblank = false;
+                surface.redraw_state.mark_idle();
                 schedule_error_recovery(surface, loop_handle, node, crtc);
             }
         }
@@ -1406,7 +1671,9 @@ impl KansoState<DrmBackend> {
                     let now: Duration = self.clock.now().into();
                     fulfill_screencopy_frames_with_cache::<DrmRenderer<'_>, GlesTexture>(
                         &mut renderer,
-                        Fourcc::Abgr8888,
+                        Fourcc::Argb8888,
+                        Some(Fourcc::Abgr8888),
+                        Some(&mut surface.screencopy_target),
                         &output,
                         true,
                         locked,
@@ -1462,27 +1729,23 @@ impl KansoState<DrmBackend> {
                 fail_frames(frames);
                 continue;
             };
-            let Some((render_node, fmt)) = self
-                .backend
-                .backends
-                .get(&key.device_id)
-                .and_then(|dev| dev.surfaces.get(&key.crtc))
-                .map(|surface| {
-                    (
-                        surface.render_node.unwrap_or(primary_gpu),
-                        surface.drm_output.format(),
-                    )
-                })
-            else {
-                fail_frames(frames);
-                continue;
-            };
 
             let cursor_theme = &self.config.config.general.cursor_theme;
             let cursor_size = self.config.config.general.cursor_size;
             let gpus = &mut self.backend.gpus;
             let cursor_cache = &mut self.backend.cursor_cache;
+            let backends = &mut self.backend.backends;
 
+            let Some(surface) = backends
+                .get_mut(&key.device_id)
+                .and_then(|dev| dev.surfaces.get_mut(&key.crtc))
+            else {
+                fail_frames(frames);
+                continue;
+            };
+
+            let render_node = surface.render_node.unwrap_or(primary_gpu);
+            let fmt = surface.drm_output.format();
             let renderer_res = if primary_gpu == render_node {
                 gpus.single_renderer(&render_node)
             } else {
@@ -1495,7 +1758,9 @@ impl KansoState<DrmBackend> {
 
             fulfill_screencopy_frames_with_cache::<DrmRenderer<'_>, GlesTexture>(
                 &mut renderer,
-                Fourcc::Abgr8888,
+                Fourcc::Argb8888,
+                Some(Fourcc::Abgr8888),
+                Some(&mut surface.screencopy_target),
                 &output,
                 true,
                 locked,
@@ -1512,6 +1777,91 @@ impl KansoState<DrmBackend> {
                 now,
                 frames,
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn surface_redraw_state_machine_is_event_driven_and_avoids_idle_timers() {
+        let mut s = SurfaceRedrawState::Idle;
+
+        // Idle -> Queued requests a timer; duplicate requests coalesce with Noop.
+        assert_eq!(s.request_redraw(), ScheduleAction::ScheduleTimer);
+        assert_eq!(s, SurfaceRedrawState::Queued);
+        assert_eq!(s.request_redraw(), ScheduleAction::Noop);
+
+        // Submitted frame moves to WaitingForVBlank without dirty flag.
+        s.mark_waiting_for_vblank();
+        assert_eq!(
+            s,
+            SurfaceRedrawState::WaitingForVBlank {
+                redraw_needed: false
+            }
+        );
+
+        // VBlank while clean goes straight to Idle with zero timer scheduled.
+        assert_eq!(s.on_vblank(true), VBlankAction::BecameIdle);
+        assert_eq!(s, SurfaceRedrawState::Idle);
+
+        // Dirtied during VBlank waits cleanly and triggers immediate render on VBlank.
+        assert_eq!(s.request_redraw(), ScheduleAction::ScheduleTimer);
+        s.mark_waiting_for_vblank();
+        assert_eq!(s.request_redraw(), ScheduleAction::Noop);
+        assert_eq!(
+            s,
+            SurfaceRedrawState::WaitingForVBlank {
+                redraw_needed: true
+            }
+        );
+        assert_eq!(s.on_vblank(true), VBlankAction::ScheduleImmediate);
+        assert_eq!(s, SurfaceRedrawState::Queued);
+
+        // Context loss / disallowed reschedule forces Idle even when dirty.
+        s.mark_waiting_for_vblank();
+        assert_eq!(s.request_redraw(), ScheduleAction::Noop);
+        assert_eq!(s.on_vblank(false), VBlankAction::BecameIdle);
+        assert_eq!(s, SurfaceRedrawState::Idle);
+    }
+
+    #[test]
+    fn compute_frame_flags_uses_primary_scanout_any_without_overlay_plane_scanout() {
+        let hw = HardwareConfig {
+            direct_scanout: true,
+            hardware_cursors: true,
+            ..HardwareConfig::default()
+        };
+        let flags = compute_frame_flags(&hw);
+        assert!(flags.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY));
+        assert!(flags.contains(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT));
+        assert!(!flags.contains(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT));
+
+        let disabled = HardwareConfig {
+            direct_scanout: false,
+            hardware_cursors: false,
+            ..HardwareConfig::default()
+        };
+        assert_eq!(compute_frame_flags(&disabled), FrameFlags::empty());
+    }
+
+    #[test]
+    fn primary_gpu_node_matches_existing_drm_siblings_without_panicking_headless() {
+        let Ok(card0) = DrmNode::from_path("/dev/dri/card0") else {
+            return;
+        };
+        assert!(is_primary_gpu_node(card0, card0));
+        if let Some(Ok(render)) = card0.node_with_type(NodeType::Render) {
+            assert!(is_primary_gpu_node(render, card0));
+            assert!(is_primary_gpu_node(card0, render));
+            assert!(is_primary_gpu_node(render, render));
+            if let Ok(card1) = DrmNode::from_path("/dev/dri/card1") {
+                if card1 != card0 {
+                    assert!(!is_primary_gpu_node(render, card1));
+                }
+            }
         }
     }
 }

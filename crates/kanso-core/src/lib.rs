@@ -10,7 +10,7 @@ pub mod wm;
 
 pub use error::CoreError;
 pub use geometry::{
-    compute_snap_rect, compute_snap_rect_scaled, round_rect_to_physical,
+    compute_snap_rect, compute_snap_rect_scaled, pixel_grid_configure_rect, round_rect_to_physical,
     snap_logical_to_pixel_grid, DecorationMode, Edge, LogicalPoint, LogicalRect, OutputId,
     PhysicalRect, SnapTarget, WindowId, WorkspaceId,
 };

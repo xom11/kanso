@@ -301,6 +301,19 @@ pub fn snap_logical_to_pixel_grid(rect: LogicalRect, scale: f64) -> LogicalRect 
     }
 }
 
+/// Converts a logical rectangle into integer Wayland position and configure size `(x, y, width, height)`
+/// by snapping endpoints on the physical pixel grid first so adjacent rectangles share exact boundaries
+/// across fractional scales such as `1.25`.
+pub fn pixel_grid_configure_rect(rect: LogicalRect, scale: f64) -> (i32, i32, i32, i32) {
+    let s = sanitize_scale(scale);
+    let phys = round_rect_to_physical(rect, s);
+    let x1 = round_edge(phys.x as f64 / s);
+    let y1 = round_edge(phys.y as f64 / s);
+    let x2 = round_edge((phys.x + phys.width) as f64 / s);
+    let y2 = round_edge((phys.y + phys.height) as f64 / s);
+    (x1, y1, (x2 - x1).max(1), (y2 - y1).max(1))
+}
+
 /// Computes the logical geometry for a [`SnapTarget`] within `workarea` using `gap`.
 pub fn compute_snap_rect(target: SnapTarget, workarea: LogicalRect, gap: i32) -> LogicalRect {
     let w = sanitize_rect(workarea);
@@ -514,5 +527,29 @@ mod tests {
         assert_eq!(max_r.right(), i32::MAX);
         assert!(PhysicalRect::new(0, 0, 0, 10).is_empty());
         assert!(PhysicalRect::new(0, 0, 10, -1).is_empty());
+    }
+
+    #[test]
+    fn pixel_grid_configure_rect_shares_boundaries_at_fractional_scales() {
+        let wa = LogicalRect::new(0.0, 0.0, 1536.0, 864.0);
+        for gap in [0, 4, 8] {
+            let left = compute_snap_rect_scaled(SnapTarget::Half(Edge::Left), wa, gap, 1.25);
+            let right = compute_snap_rect_scaled(SnapTarget::Half(Edge::Right), wa, gap, 1.25);
+            let (lx, ly, lw, lh) = pixel_grid_configure_rect(left, 1.25);
+            let (rx, ry, rw, rh) = pixel_grid_configure_rect(right, 1.25);
+            assert_eq!(ly, ry);
+            assert_eq!(lh, rh);
+            assert!(lx >= 0 && lw >= 1 && rw >= 1);
+            assert_eq!(rx - (lx + lw), gap);
+            assert_eq!(rx + rw + gap, 1536);
+        }
+
+        // Exact edge sharing across odd logical widths at 1.25x.
+        let left_odd = LogicalRect::new(0.0, 0.0, 771.2, 864.0);
+        let right_odd = LogicalRect::new(771.2, 0.0, 764.8, 864.0);
+        let (lx, _, lw, _) = pixel_grid_configure_rect(left_odd, 1.25);
+        let (rx, _, rw, _) = pixel_grid_configure_rect(right_odd, 1.25);
+        assert_eq!(lx + lw, rx);
+        assert_eq!(rx + rw, 1536);
     }
 }
