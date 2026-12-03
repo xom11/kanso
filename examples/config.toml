@@ -1,6 +1,257 @@
-# Example Cairn configuration (skeleton)
+# Cairn Example Configuration
+#
+# Cairn treats all configuration files as strictly read-only and validates
+# every section with `deny_unknown_fields` (no silent fallback to defaults).
+# Validate changes before reloading with:
+#   cairn validate --config ~/.config/cairn/config.toml
+
+# Recursive includes (relative to this file's directory or `~/` expanded).
+# Glob patterns match in sorted order and produce no error when empty;
+# literal paths fail validation if missing or if an include cycle exists.
+include = [
+    "conf.d/*.toml",
+    # "local.toml",
+    # "~/dotfiles/cairn-host.toml",
+]
+
 [general]
-decoration = "client"
+# CSD-first stacking with 0 px gaps and instant geometry transitions.
+decoration = "client"   # "client" | "server"
 gap = 0
 workspaces = 4
 animations = false
+cursor_theme = "Adwaita"
+cursor_size = 24
+mru_scope = "global"    # "global" | "workspace"
+
+[input.touchpad]
+natural_scroll = true
+tap = true
+disable_while_typing = true
+middle_emulation = true
+scroll_method = "two_finger" # "two_finger" | "edge" | "none"
+accel_speed = -0.3
+
+[input.pointer]
+accel_speed = -0.2
+
+[input.keyboard]
+repeat_rate = 30
+repeat_delay = 300
+xkb_layout = "us"
+xkb_variant = ""
+
+[outputs]
+mode = "extend" # "extend" | "external" | "internal"
+lid_closed_external_only = true
+
+# Evaluated before advertising `wl_output` / `wp_fractional_scale_v1` to clients
+# so Chromium/Electron never observe a transient 1x -> 2x scale flip.
+scale_rules = [
+    { min_width = 3840, scale = 2.0 },
+    { min_width = 0, scale = 1.25 },
+]
+
+# Optional executable hook invoked prior to display wake and persisted state file.
+# before_wake_hook = "~/.local/bin/cairn-before-wake"
+# state_file = "~/.local/state/cairn/outputs.json"
+# Optional alternative location to `[launcher].file`:
+# launcher_file = "launch-app.toml"
+
+[idle]
+blank_when_locked_secs = 10
+lock_secs = 3600
+blank_secs = 3610
+suspend_secs = 3620
+lock_cmd = "hyprlock"
+suspend_cmd = "systemctl suspend"
+
+[hardware]
+# Ordered list of DRM devices (accepts udev symlinks; primary render node first).
+# Empty auto-discovers available DRM cards.
+# drm_devices = ["/dev/dri/intel-card", "/dev/dri/nvidia-card"]
+drm_devices = []
+
+# Per-host safety toggles (useful on Qualcomm `msm`/`freedreno` ARM64 laptops
+# or hybrid NVIDIA Optimus setups if a driver/kernel exhibits sync glitches).
+explicit_sync = true
+hardware_cursors = true
+direct_scanout = true
+
+[xwayland]
+# Lazy-spawned xwayland-satellite bridge for legacy X11 apps.
+enabled = true
+satellite = true
+binary = "xwayland-satellite"
+
+[launcher]
+# Point directly at an external `launch-app.toml` file (watched & hot-reloaded)
+# using `launch = "confirm" | "always" | "never"` and `"AppA || AppB"` chains.
+# file = "launch-app.toml"
+# command_template = "gtk-launch {app}"
+default_launch = "confirm"
+
+# --- Window Switching (True MRU Ping-Pong) ---
+
+[[keybind]]
+key = "W-Tab"
+action = "mru_ping_pong"
+
+[[keybind]]
+key = "A-Tab"
+action = "mru_ping_pong"
+
+[[keybind]]
+key = "W-S-Tab"
+action = "next_window"
+
+[[keybind]]
+key = "A-S-Tab"
+action = "previous_window"
+
+# --- Window Snapping (`Cap+, . ; '` Hyper layer & Super+Arrows) ---
+# Assuming CapsLock is mapped to Hyper/Ctrl+Super+Alt (`C-W-A-...`):
+
+[[keybind]]
+key = "C-W-A-comma"
+action = { snap = { edge = "left" } }
+
+[[keybind]]
+key = "C-W-A-period"
+action = { snap = { edge = "right" } }
+
+[[keybind]]
+key = "C-W-A-semicolon"
+action = { snap = { edge = "up" } }
+
+[[keybind]]
+key = "C-W-A-apostrophe"
+action = { snap = { edge = "down" } }
+
+[[keybind]]
+key = "W-Left"
+action = { snap = { edge = "left" } }
+
+[[keybind]]
+key = "W-Right"
+action = { snap = { edge = "right" } }
+
+[[keybind]]
+key = "W-Up"
+action = { snap = { edge = "up" } }
+
+[[keybind]]
+key = "W-Down"
+action = { snap = { edge = "down" } }
+
+# --- Press & Release on the Same Key (Push-to-Talk Dictation) ---
+# `on = "press"` and `on = "release"` are indexed independently and never collide.
+
+[[keybind]]
+key = "F19"
+on = "press"
+action = { exec = ["dictate-ctl", "start"] }
+
+[[keybind]]
+key = "F19"
+on = "release"
+action = { exec = ["dictate-ctl", "stop"] }
+
+# --- Core Launch & Window Actions ---
+# Both dash notation (`W-Return`) and plus notation (`ctrl+super+alt+slash`) work.
+
+[[keybind]]
+key = "W-Return"
+action = { exec = ["foot"] }
+
+[[keybind]]
+key = "W-p"
+action = { launch_app = { candidates = ["fuzzel", "wofi", "rofi"], launch_mode = "confirm" } }
+
+[[keybind]]
+key = "W-q"
+action = "close"
+
+[[keybind]]
+key = "W-m"
+action = "toggle_maximize"
+
+[[keybind]]
+key = "W-f"
+action = "toggle_fullscreen"
+
+[[keybind]]
+key = "W-S-t"
+action = "toggle_always_on_top"
+
+[[keybind]]
+key = "ctrl+super+alt+slash"
+action = "toggle_caffeine"
+
+# --- Workspaces (1..4) ---
+
+[[keybind]]
+key = "W-1"
+action = { go_to_workspace = 1 }
+
+[[keybind]]
+key = "W-2"
+action = { go_to_workspace = 2 }
+
+[[keybind]]
+key = "W-3"
+action = { go_to_workspace = 3 }
+
+[[keybind]]
+key = "W-4"
+action = { go_to_workspace = 4 }
+
+[[keybind]]
+key = "W-S-1"
+action = { send_to_workspace = { workspace = 1, follow = true } }
+
+[[keybind]]
+key = "W-S-2"
+action = { send_to_workspace = { workspace = 2, follow = true } }
+
+[[keybind]]
+key = "W-S-3"
+action = { send_to_workspace = { workspace = 3, follow = true } }
+
+[[keybind]]
+key = "W-S-4"
+action = { send_to_workspace = { workspace = 4, follow = true } }
+
+# --- Outputs & Session Control ---
+
+[[keybind]]
+key = "W-o"
+action = { set_output_mode = "extend" }
+
+[[keybind]]
+key = "W-S-o"
+action = { set_output_mode = "external" }
+
+[[keybind]]
+key = "W-S-r"
+action = "reload_config"
+
+[[keybind]]
+key = "W-S-e"
+action = "quit"
+
+# --- Window Rules (Regex matched on `app_id` and/or `title`) ---
+
+[[window_rule]]
+title = "^Picture-in-Picture$"
+always_on_top = true
+inhibit_idle = true
+
+[[window_rule]]
+app_id = "^(firefox|chromium)$"
+workspace = 2
+
+[[window_rule]]
+app_id = "^steam$"
+workspace = 4
+decoration = "server"

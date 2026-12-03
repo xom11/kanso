@@ -1,0 +1,482 @@
+use std::fs;
+use std::io::{BufReader, Cursor, Write};
+use std::os::unix::net::UnixListener;
+use std::path::Path;
+use std::thread;
+
+use cairn_ipc::{
+    decode_line, discover_socket_path, encode_line, format_response, read_bounded_line, send_once,
+    Event, IpcClient, IpcError, MsgArgs, MsgCommand, OutputInfo, Request, Response, WindowInfo,
+    WorkspaceInfo, PROTOCOL_VERSION,
+};
+use clap::Parser;
+
+#[test]
+fn request_response_event_json_round_trip() {
+    let requests = vec![
+        Request::GetVersion,
+        Request::GetOutputs,
+        Request::GetWindows,
+        Request::GetWorkspaces,
+        Request::GetFocusedWindow,
+        Request::FocusWindow { id: 42 },
+        Request::CloseWindow { id: None },
+        Request::CloseWindow { id: Some(7) },
+        Request::SnapWindow {
+            edge: "left".to_string(),
+        },
+        Request::ToggleMaximize,
+        Request::ToggleFullscreen,
+        Request::MruPingPong,
+        Request::GoToWorkspace { workspace: 2 },
+        Request::SendToWorkspace {
+            workspace: 3,
+            follow: true,
+        },
+        Request::SetOutputMode {
+            mode: "external".to_string(),
+        },
+        Request::SetDpms { enabled: false },
+        Request::SetCaffeine { enabled: None },
+        Request::SetCaffeine {
+            enabled: Some(true),
+        },
+        Request::ReloadConfig,
+        Request::Quit,
+        Request::Subscribe,
+    ];
+
+    for req in requests {
+        let line = encode_line(&req).unwrap();
+        assert!(line.ends_with('\n'));
+        let decoded: Request = decode_line(&line).unwrap();
+        assert_eq!(decoded, req);
+    }
+
+    // Verify exact `"cmd"` wire tag and unknown field rejection on both unit & struct Request variants.
+    let raw_cmd = r#"{"cmd":"go_to_workspace","workspace":2}"#;
+    assert_eq!(
+        decode_line::<Request>(raw_cmd).unwrap(),
+        Request::GoToWorkspace { workspace: 2 }
+    );
+    let unknown_unit_field = r#"{"cmd":"get_version","bogus":123}"#;
+    assert!(decode_line::<Request>(unknown_unit_field).is_err());
+    let unknown_struct_field = r#"{"cmd":"go_to_workspace","workspace":2,"bogus":123}"#;
+    assert!(decode_line::<Request>(unknown_struct_field).is_err());
+
+    let output = OutputInfo {
+        name: "eDP-1".to_string(),
+        width: 2880,
+        height: 1800,
+        refresh_mhz: 120_000,
+        scale: 2.0,
+        x: 0,
+        y: 0,
+        enabled: true,
+        dpms_on: true,
+        is_internal: true,
+        focused: true,
+    };
+    let window = WindowInfo {
+        id: 101,
+        app_id: "foot".to_string(),
+        title: "shell".to_string(),
+        workspace: 1,
+        output: Some("eDP-1".to_string()),
+        x: 0,
+        y: 0,
+        width: 1440,
+        height: 900,
+        focused: true,
+        maximized: false,
+        fullscreen: false,
+        minimized: false,
+        always_on_top: false,
+        is_xwayland: false,
+    };
+    let workspace = WorkspaceInfo {
+        id: 1,
+        name: "1".to_string(),
+        focused: true,
+        window_count: 1,
+        output: Some("eDP-1".to_string()),
+    };
+
+    let responses = vec![
+        Response::Ok,
+        Response::Version {
+            protocol_version: PROTOCOL_VERSION,
+            cairn_version: "0.1.0".to_string(),
+        },
+        Response::Outputs {
+            outputs: vec![output.clone()],
+        },
+        Response::Windows {
+            windows: vec![window.clone()],
+        },
+        Response::Workspaces {
+            workspaces: vec![workspace],
+        },
+        Response::FocusedWindow {
+            window: Some(window.clone()),
+        },
+        Response::Error {
+            message: "unknown window".to_string(),
+        },
+    ];
+    for resp in responses {
+        let line = encode_line(&resp).unwrap();
+        let decoded: Response = decode_line(&line).unwrap();
+        assert_eq!(decoded, resp);
+    }
+
+    let events = vec![
+        Event::WindowFocusChanged {
+            id: Some(101),
+            app_id: Some("foot".to_string()),
+            title: Some("shell".to_string()),
+        },
+        Event::WindowOpened { window },
+        Event::WindowClosed { id: 101 },
+        Event::WorkspaceChanged {
+            workspace: 2,
+            previous: Some(1),
+            output: Some("eDP-1".to_string()),
+        },
+        Event::OutputChanged {
+            outputs: vec![output],
+        },
+        Event::LockStateChanged { locked: true },
+        Event::ConfigReloaded {
+            ok: false,
+            error: Some("bad syntax".to_string()),
+        },
+        Event::CaffeineChanged { enabled: true },
+    ];
+    for ev in events {
+        let line = encode_line(&ev).unwrap();
+        let decoded: Event = decode_line(&line).unwrap();
+        assert_eq!(decoded, ev);
+    }
+}
+
+#[test]
+fn socket_discovery_precedence_and_fallback_scan() {
+    let dir = tempfile::Builder::new().prefix("cdisc").tempdir().unwrap();
+
+    // 1. Explicit CAIRN_SOCKET wins immediately.
+    let explicit = discover_socket_path(
+        Some("/tmp/custom-cairn.sock"),
+        Some(dir.path()),
+        Some("wayland-0"),
+    );
+    assert_eq!(explicit, Path::new("/tmp/custom-cairn.sock"));
+
+    // 2. When primary doesn't exist and no other sockets exist, returns default wayland-0 path.
+    let missing_default = discover_socket_path(None, Some(dir.path()), None);
+    assert_eq!(missing_default, dir.path().join("cairn-wayland-0.sock"));
+
+    // 3. Fallback scan discovers cairn-*.sock when expected WAYLAND_DISPLAY socket is absent.
+    let fallback_sock = dir.path().join("cairn-wayland-1.sock");
+    fs::write(&fallback_sock, "").unwrap();
+    let discovered = discover_socket_path(None, Some(dir.path()), Some("wayland-9"));
+    assert_eq!(discovered, fallback_sock);
+
+    // 4. Primary socket takes precedence over other cairn-*.sock files when present.
+    let primary_sock = dir.path().join("cairn-wayland-9.sock");
+    fs::write(&primary_sock, "").unwrap();
+    let exact = discover_socket_path(None, Some(dir.path()), Some("wayland-9"));
+    assert_eq!(exact, primary_sock);
+}
+
+#[test]
+fn bounded_line_reader_enforces_limit_and_handles_crlf_and_eof() {
+    let mut reader = BufReader::new(Cursor::new(b"hello\r\nworld"));
+    assert_eq!(
+        read_bounded_line(&mut reader, 64).unwrap(),
+        Some("hello".to_string())
+    );
+    assert_eq!(
+        read_bounded_line(&mut reader, 64).unwrap(),
+        Some("world".to_string())
+    );
+    assert_eq!(read_bounded_line(&mut reader, 64).unwrap(), None);
+
+    let mut oversized = BufReader::new(Cursor::new(b"1234567890\n"));
+    let err = read_bounded_line(&mut oversized, 5).unwrap_err();
+    assert!(matches!(err, IpcError::MessageTooLarge { limit: 5 }));
+}
+
+#[test]
+fn unix_socket_round_trip_multiple_requests() {
+    let dir = tempfile::Builder::new().prefix("ci").tempdir().unwrap();
+    let sock_path = dir.path().join("cairn.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = stream;
+
+        while let Some(line) = read_bounded_line(&mut reader, 4096).unwrap() {
+            let req: Request = decode_line(&line).unwrap();
+            let resp = match req {
+                Request::GetVersion => Response::Version {
+                    protocol_version: PROTOCOL_VERSION,
+                    cairn_version: "0.1.0-test".to_string(),
+                },
+                Request::GetWorkspaces => Response::Workspaces {
+                    workspaces: vec![WorkspaceInfo {
+                        id: 1,
+                        name: "1".to_string(),
+                        focused: true,
+                        window_count: 2,
+                        output: Some("eDP-1".to_string()),
+                    }],
+                },
+                Request::MruPingPong => Response::Ok,
+                Request::FocusWindow { id: 999 } => Response::Error {
+                    message: "window 999 not found".to_string(),
+                },
+                other => Response::Error {
+                    message: format!("unexpected request: {other:?}"),
+                },
+            };
+            let encoded = encode_line(&resp).unwrap();
+            writer.write_all(encoded.as_bytes()).unwrap();
+            writer.flush().unwrap();
+        }
+    });
+
+    let mut client = IpcClient::connect(&sock_path).unwrap();
+
+    assert_eq!(
+        client.send(&Request::GetVersion).unwrap(),
+        Response::Version {
+            protocol_version: PROTOCOL_VERSION,
+            cairn_version: "0.1.0-test".to_string(),
+        }
+    );
+    match client.send(&Request::GetWorkspaces).unwrap() {
+        Response::Workspaces { workspaces } => {
+            assert_eq!(workspaces.len(), 1);
+            assert_eq!(workspaces[0].window_count, 2);
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+    assert_eq!(client.send(&Request::MruPingPong).unwrap(), Response::Ok);
+    assert_eq!(
+        client.send(&Request::FocusWindow { id: 999 }).unwrap(),
+        Response::Error {
+            message: "window 999 not found".to_string(),
+        }
+    );
+
+    drop(client);
+    server.join().unwrap();
+}
+
+#[test]
+fn unix_socket_send_once_helper() {
+    let dir = tempfile::Builder::new().prefix("co").tempdir().unwrap();
+    let sock_path = dir.path().join("once.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = stream;
+        let line = read_bounded_line(&mut reader, 4096).unwrap().unwrap();
+        let req: Request = decode_line(&line).unwrap();
+        assert_eq!(req, Request::ReloadConfig);
+        writer
+            .write_all(encode_line(&Response::Ok).unwrap().as_bytes())
+            .unwrap();
+    });
+
+    let resp = send_once(&sock_path, &Request::ReloadConfig).unwrap();
+    assert_eq!(resp, Response::Ok);
+    server.join().unwrap();
+}
+
+#[test]
+fn unix_socket_event_subscription_streaming() {
+    let dir = tempfile::Builder::new().prefix("cs").tempdir().unwrap();
+    let sock_path = dir.path().join("events.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+
+    let expected_events = vec![
+        Event::WindowFocusChanged {
+            id: Some(5),
+            app_id: Some("foot".to_string()),
+            title: Some("zsh".to_string()),
+        },
+        Event::LockStateChanged { locked: true },
+        Event::ConfigReloaded {
+            ok: true,
+            error: None,
+        },
+        Event::CaffeineChanged { enabled: false },
+    ];
+    let server_events = expected_events.clone();
+
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = stream;
+
+        let line = read_bounded_line(&mut reader, 4096).unwrap().unwrap();
+        let req: Request = decode_line(&line).unwrap();
+        assert_eq!(req, Request::Subscribe);
+
+        writer
+            .write_all(encode_line(&Response::Ok).unwrap().as_bytes())
+            .unwrap();
+        writer.flush().unwrap();
+
+        for ev in server_events {
+            writer
+                .write_all(encode_line(&ev).unwrap().as_bytes())
+                .unwrap();
+            writer.flush().unwrap();
+        }
+    });
+
+    let client = IpcClient::connect(&sock_path).unwrap();
+    let stream = client.subscribe().unwrap();
+    let received: Vec<Event> = stream.collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(received, expected_events);
+
+    server.join().unwrap();
+}
+
+#[test]
+fn subscribe_server_error_is_propagated() {
+    let dir = tempfile::Builder::new().prefix("ce").tempdir().unwrap();
+    let sock_path = dir.path().join("err.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = stream;
+        let _ = read_bounded_line(&mut reader, 4096).unwrap();
+        let err = Response::Error {
+            message: "subscriber limit reached".to_string(),
+        };
+        writer
+            .write_all(encode_line(&err).unwrap().as_bytes())
+            .unwrap();
+    });
+
+    let client = IpcClient::connect(&sock_path).unwrap();
+    let err = client.subscribe().unwrap_err();
+    assert!(matches!(err, IpcError::ServerError(msg) if msg == "subscriber limit reached"));
+
+    server.join().unwrap();
+}
+
+#[test]
+fn cli_msg_args_parse_all_subcommands_and_flags() {
+    let args = MsgArgs::try_parse_from(["msg", "--json", "get-windows"]).unwrap();
+    assert!(args.json);
+    assert_eq!(args.to_request(), Request::GetWindows);
+
+    // Global `--json` works after the subcommand too.
+    let args_after =
+        MsgArgs::try_parse_from(["msg", "send-to-workspace", "2", "--follow", "--json"]).unwrap();
+    assert!(args_after.json);
+    assert_eq!(
+        args_after.to_request(),
+        Request::SendToWorkspace {
+            workspace: 2,
+            follow: true
+        }
+    );
+
+    let cases: &[(&[&str], Request)] = &[
+        (&["msg", "get-version"], Request::GetVersion),
+        (&["msg", "version"], Request::GetVersion),
+        (&["msg", "outputs"], Request::GetOutputs),
+        (&["msg", "workspaces"], Request::GetWorkspaces),
+        (&["msg", "focused"], Request::GetFocusedWindow),
+        (
+            &["msg", "focus-window", "77"],
+            Request::FocusWindow { id: 77 },
+        ),
+        (&["msg", "close-window"], Request::CloseWindow { id: None }),
+        (
+            &["msg", "close-window", "12"],
+            Request::CloseWindow { id: Some(12) },
+        ),
+        (
+            &["msg", "snap-window", "left"],
+            Request::SnapWindow {
+                edge: "left".to_string(),
+            },
+        ),
+        (&["msg", "toggle-maximize"], Request::ToggleMaximize),
+        (&["msg", "toggle-fullscreen"], Request::ToggleFullscreen),
+        (&["msg", "mru-ping-pong"], Request::MruPingPong),
+        (
+            &["msg", "go-to-workspace", "4"],
+            Request::GoToWorkspace { workspace: 4 },
+        ),
+        (
+            &["msg", "set-output-mode", "external"],
+            Request::SetOutputMode {
+                mode: "external".to_string(),
+            },
+        ),
+        (
+            &["msg", "set-dpms", "off"],
+            Request::SetDpms { enabled: false },
+        ),
+        (
+            &["msg", "set-dpms", "on"],
+            Request::SetDpms { enabled: true },
+        ),
+        (
+            &["msg", "set-caffeine"],
+            Request::SetCaffeine { enabled: None },
+        ),
+        (
+            &["msg", "set-caffeine", "on"],
+            Request::SetCaffeine {
+                enabled: Some(true),
+            },
+        ),
+        (&["msg", "reload"], Request::ReloadConfig),
+        (&["msg", "quit"], Request::Quit),
+        (&["msg", "subscribe"], Request::Subscribe),
+    ];
+
+    for (argv, expected) in cases {
+        let parsed = MsgArgs::try_parse_from(*argv)
+            .unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"));
+        assert_eq!(&parsed.to_request(), expected);
+    }
+
+    assert!(MsgArgs::try_parse_from(["msg", "snap-window", "diagonal"]).is_err());
+    assert!(MsgArgs::try_parse_from(["msg", "set-output-mode", "mirror"]).is_err());
+
+    let args_with_sock =
+        MsgArgs::try_parse_from(["msg", "--socket", "/tmp/c.sock", "get-version"]).unwrap();
+    assert_eq!(args_with_sock.command, MsgCommand::GetVersion);
+    assert_eq!(
+        args_with_sock.socket.as_deref(),
+        Some(Path::new("/tmp/c.sock"))
+    );
+
+    let ver_resp = Response::Version {
+        protocol_version: PROTOCOL_VERSION,
+        cairn_version: "0.1.0".to_string(),
+    };
+    assert_eq!(
+        format_response(&ver_resp, false).unwrap(),
+        "cairn 0.1.0 (ipc v1)"
+    );
+    assert!(format_response(&ver_resp, true)
+        .unwrap()
+        .contains("\"protocol_version\": 1"));
+}

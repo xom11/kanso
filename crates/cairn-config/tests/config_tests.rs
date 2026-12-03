@@ -1,0 +1,571 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use cairn_config::{
+    expand_tilde_with_home, format_errors, load_and_validate, load_from_str, load_launcher_toml,
+    parse_candidate_chain, parse_launcher_toml, ActionConfig, ConfigError, DecorationMode,
+    EdgeConfig, KeyCombo, LaunchMode, Modifiers, MruScope, OutputModeConfig, ScrollMethod,
+    TriggerPhase,
+};
+use tempfile::TempDir;
+
+fn write_file(dir: &Path, rel: &str, content: &str) -> PathBuf {
+    let path = dir.join(rel);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(&path, content).unwrap();
+    path
+}
+
+#[test]
+fn empty_config_uses_exact_defaults() {
+    let validated = load_from_str("", Path::new("/tmp/virtual/config.toml")).unwrap();
+    let cfg = &validated.config;
+
+    assert_eq!(cfg.general.decoration, DecorationMode::Client);
+    assert_eq!(cfg.general.gap, 0);
+    assert_eq!(cfg.general.workspaces, 4);
+    assert!(!cfg.general.animations);
+    assert_eq!(cfg.general.cursor_theme, "Adwaita");
+    assert_eq!(cfg.general.cursor_size, 24);
+    assert_eq!(cfg.general.mru_scope, MruScope::Global);
+
+    assert!(cfg.input.touchpad.natural_scroll);
+    assert!(cfg.input.touchpad.tap);
+    assert!(cfg.input.touchpad.disable_while_typing);
+    assert!(cfg.input.touchpad.middle_emulation);
+    assert_eq!(cfg.input.touchpad.scroll_method, ScrollMethod::TwoFinger);
+    assert!((cfg.input.touchpad.accel_speed - (-0.3)).abs() < f64::EPSILON);
+    assert!((cfg.input.pointer.accel_speed - (-0.2)).abs() < f64::EPSILON);
+    assert_eq!(cfg.input.keyboard.repeat_rate, 30);
+    assert_eq!(cfg.input.keyboard.repeat_delay, 300);
+    assert_eq!(cfg.input.keyboard.xkb_layout, "us");
+    assert_eq!(cfg.input.keyboard.xkb_variant, "");
+
+    assert_eq!(cfg.outputs.mode, OutputModeConfig::Extend);
+    assert!(cfg.outputs.lid_closed_external_only);
+    assert_eq!(cfg.outputs.scale_rules.len(), 2);
+    assert_eq!(cfg.outputs.scale_rules[0].min_width, 3840);
+    assert!((cfg.outputs.scale_rules[0].scale - 2.0).abs() < f64::EPSILON);
+    assert_eq!(cfg.outputs.scale_rules[1].min_width, 0);
+    assert!((cfg.outputs.scale_rules[1].scale - 1.25).abs() < f64::EPSILON);
+    assert!((validated.scale_for_width(3840) - 2.0).abs() < f64::EPSILON);
+    assert!((validated.scale_for_width(2560) - 1.25).abs() < f64::EPSILON);
+
+    assert_eq!(cfg.idle.blank_when_locked_secs, 10);
+    assert_eq!(cfg.idle.lock_secs, 3600);
+    assert_eq!(cfg.idle.blank_secs, 3610);
+    assert_eq!(cfg.idle.suspend_secs, 3620);
+
+    assert!(cfg.hardware.drm_devices.is_empty());
+    assert!(cfg.hardware.explicit_sync);
+    assert!(cfg.hardware.hardware_cursors);
+    assert!(cfg.hardware.direct_scanout);
+
+    assert!(cfg.xwayland.enabled);
+    assert!(cfg.xwayland.satellite);
+    assert_eq!(cfg.xwayland.binary, "xwayland-satellite");
+    assert!(cfg.launcher.is_none());
+}
+
+#[test]
+fn unknown_fields_rejected_everywhere() {
+    let cases = [
+        "bogus_top_level = 1\n",
+        "[general]\nbogus_general = true\n",
+        "[input.touchpad]\nnatural_scrol = true\n",
+        "[input.pointer]\nsensitivity = 1.0\n",
+        "[input.keyboard]\nlayout = \"us\"\n",
+        "[outputs]\nunknown_output_opt = \"x\"\n",
+        "[idle]\nextra_timeout = 5\n",
+        "[hardware]\nforce_gpu = true\n",
+        "[xwayland]\nport = 1\n",
+        "[launcher]\nunknown = \"x\"\n",
+        "[[keybind]]\nkey = \"W-q\"\naction = \"close\"\nextra = true\n",
+        "[[keybind]]\nkey = \"W-Left\"\naction = { snap = { edge = \"left\", extra = 1 } }\n",
+        "[[keybind]]\nkey = \"W-1\"\naction = { send_to_workspace = { workspace = 1, bogus = true } }\n",
+        "[[keybind]]\nkey = \"W-p\"\naction = { launch_app = { candidates = [\"foot\"], extra = 1 } }\n",
+        "[[window_rule]]\napp_id = \"foot\"\nopacity = 0.9\n",
+    ];
+
+    for raw in cases {
+        let errs = load_from_str(raw, Path::new("/tmp/virtual/config.toml"))
+            .expect_err(&format!("expected schema rejection for:\n{raw}"));
+        assert!(
+            errs.iter().any(|e| matches!(e, ConfigError::Schema { .. })),
+            "expected ConfigError::Schema for:\n{raw}\ngot: {errs:?}"
+        );
+    }
+}
+
+#[test]
+fn unknown_field_in_included_file_reports_included_path() {
+    let dir = TempDir::new().unwrap();
+    let bad = write_file(
+        dir.path(),
+        "conf.d/bad.toml",
+        "[general]\ntypo_field = 42\n",
+    );
+    let root = write_file(
+        dir.path(),
+        "config.toml",
+        "include = [\"conf.d/bad.toml\"]\n",
+    );
+
+    let errs = load_and_validate(&root).unwrap_err();
+    let canonical_bad = fs::canonicalize(&bad).unwrap();
+    assert!(errs.iter().any(|err| match err {
+        ConfigError::Schema { path, .. } => path == &canonical_bad,
+        _ => false,
+    }));
+}
+
+#[test]
+fn recursive_include_glob_deep_merge_and_ordering() {
+    let dir = TempDir::new().unwrap();
+    write_file(
+        dir.path(),
+        "conf.d/01-base.toml",
+        r#"
+[general]
+gap = 4
+cursor_theme = "Breeze"
+
+[[keybind]]
+key = "W-1"
+action = { go_to_workspace = 1 }
+
+[[window_rule]]
+app_id = "^foot$"
+workspace = 1
+"#,
+    );
+    write_file(
+        dir.path(),
+        "conf.d/02-override.toml",
+        r#"
+[general]
+gap = 8
+
+[[keybind]]
+key = "W-2"
+action = { go_to_workspace = 2 }
+"#,
+    );
+    let root = write_file(
+        dir.path(),
+        "config.toml",
+        r#"
+include = ["conf.d/*.toml", "missing_glob/*.toml"]
+
+[general]
+workspaces = 6
+
+[[keybind]]
+key = "W-3"
+action = { go_to_workspace = 3 }
+
+[[window_rule]]
+title = "^PIP$"
+always_on_top = true
+"#,
+    );
+
+    let validated = load_and_validate(&root).unwrap();
+    // Later include overrides earlier include for `gap`; `01-base` cursor_theme survives;
+    // main config overrides `workspaces`.
+    assert_eq!(validated.config.general.gap, 8);
+    assert_eq!(validated.config.general.cursor_theme, "Breeze");
+    assert_eq!(validated.config.general.workspaces, 6);
+
+    // Array tables append in include order then root.
+    assert_eq!(validated.keybinds.len(), 3);
+    assert_eq!(validated.keybinds[0].action, ActionConfig::GoToWorkspace(1));
+    assert_eq!(validated.keybinds[1].action, ActionConfig::GoToWorkspace(2));
+    assert_eq!(validated.keybinds[2].action, ActionConfig::GoToWorkspace(3));
+
+    assert_eq!(validated.window_rules.len(), 2);
+    assert_eq!(validated.loaded_files.len(), 3);
+}
+
+#[test]
+fn missing_literal_include_fails() {
+    let dir = TempDir::new().unwrap();
+    let root = write_file(
+        dir.path(),
+        "config.toml",
+        "include = [\"does-not-exist.toml\"]\n",
+    );
+    let errs = load_and_validate(&root).unwrap_err();
+    assert!(errs
+        .iter()
+        .any(|e| matches!(e, ConfigError::IncludeNotFound { .. })));
+}
+
+#[test]
+fn include_cycle_detection_direct_indirect_and_diamond() {
+    // Direct self-cycle: a -> a
+    let dir1 = TempDir::new().unwrap();
+    let a1 = write_file(dir1.path(), "a.toml", "include = [\"a.toml\"]\n");
+    let errs1 = load_and_validate(&a1).unwrap_err();
+    assert!(errs1
+        .iter()
+        .any(|e| matches!(e, ConfigError::IncludeCycle { chain } if chain.len() == 2)));
+
+    // 3-hop cycle: a -> b -> c -> a
+    let dir2 = TempDir::new().unwrap();
+    let a2 = write_file(dir2.path(), "a.toml", "include = [\"b.toml\"]\n");
+    write_file(dir2.path(), "b.toml", "include = [\"c.toml\"]\n");
+    write_file(dir2.path(), "c.toml", "include = [\"a.toml\"]\n");
+    let errs2 = load_and_validate(&a2).unwrap_err();
+    let formatted = format_errors(&errs2);
+    assert!(errs2
+        .iter()
+        .any(|e| matches!(e, ConfigError::IncludeCycle { chain } if chain.len() == 4)));
+    assert!(formatted.contains("include cycle detected"));
+
+    // Diamond include (valid DAG): main -> [a, b], a -> common, b -> common
+    let dir3 = TempDir::new().unwrap();
+    write_file(
+        dir3.path(),
+        "common.toml",
+        "[[keybind]]\nkey = \"W-q\"\naction = \"close\"\n",
+    );
+    write_file(dir3.path(), "a.toml", "include = [\"common.toml\"]\n");
+    write_file(dir3.path(), "b.toml", "include = [\"common.toml\"]\n");
+    let main3 = write_file(
+        dir3.path(),
+        "main.toml",
+        "include = [\"a.toml\", \"b.toml\"]\n",
+    );
+    let validated = load_and_validate(&main3).unwrap();
+    assert_eq!(validated.keybinds.len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_include_cycle_is_detected() {
+    let dir = TempDir::new().unwrap();
+    let a = write_file(dir.path(), "a.toml", "include = [\"b_link.toml\"]\n");
+    let b = write_file(dir.path(), "b.toml", "include = [\"a_link.toml\"]\n");
+    std::os::unix::fs::symlink(&b, dir.path().join("b_link.toml")).unwrap();
+    std::os::unix::fs::symlink(&a, dir.path().join("a_link.toml")).unwrap();
+
+    let errs = load_and_validate(&a).unwrap_err();
+    assert!(errs
+        .iter()
+        .any(|e| matches!(e, ConfigError::IncludeCycle { .. })));
+}
+
+#[test]
+fn keybind_parser_styles_equivalence_and_validation() {
+    let combo1 = KeyCombo::parse("W-C-S-p").unwrap();
+    assert_eq!(
+        combo1.modifiers,
+        Modifiers::SUPER | Modifiers::CTRL | Modifiers::SHIFT
+    );
+    assert_eq!(combo1.keysym, "p");
+
+    let combo2 = KeyCombo::parse("ctrl+super+alt+a").unwrap();
+    assert_eq!(
+        combo2.modifiers,
+        Modifiers::CTRL | Modifiers::SUPER | Modifiers::ALT
+    );
+    assert_eq!(combo2.keysym, "a");
+
+    // Canonical equivalence between dash and plus notation.
+    assert_eq!(
+        KeyCombo::parse("W-Left").unwrap(),
+        KeyCombo::parse("super+left").unwrap()
+    );
+    assert_eq!(
+        KeyCombo::parse("C-W-A-comma").unwrap(),
+        KeyCombo::parse("ctrl+win+mod1+comma").unwrap()
+    );
+
+    // Special keysyms.
+    for valid in [
+        "Return",
+        "W-Tab",
+        "XF86Tools",
+        "XF86AudioRaiseVolume",
+        "F19",
+        "Print",
+        "C-W-A-period",
+        "C-W-A-semicolon",
+        "C-W-A-apostrophe",
+        "ctrl+super+alt+slash",
+        "KP_Enter",
+        "U00E9",
+    ] {
+        assert!(KeyCombo::parse(valid).is_ok(), "expected valid: {valid}");
+    }
+
+    // Invalid key combos.
+    for invalid in [
+        "",
+        "   ",
+        "W-",
+        "+a",
+        "W--a",
+        "ctrl++a",
+        "W+C-a",
+        "C-C-a",
+        "W-M-a",
+        "Hyper-a",
+        "W-F0",
+        "W-F36",
+        "W-NotARealKey",
+        "W-a b",
+    ] {
+        assert!(
+            KeyCombo::parse(invalid).is_err(),
+            "expected invalid: {invalid}"
+        );
+    }
+}
+
+#[test]
+fn press_and_release_bindings_on_same_key_coexist() {
+    let raw = r#"
+[[keybind]]
+key = "F19"
+on = "press"
+action = { exec = ["dictate", "start"] }
+
+[[keybind]]
+key = "F19"
+on = "release"
+action = { exec = ["dictate", "stop"] }
+
+[[keybind]]
+key = "W-Return"
+action = { exec = ["foot"] }
+"#;
+
+    let validated = load_from_str(raw, Path::new("/tmp/virtual/config.toml")).unwrap();
+    assert_eq!(validated.keybinds.len(), 3);
+
+    let f19 = KeyCombo::parse("F19").unwrap();
+    let (press, release) = validated.keybinds_for_combo(&f19);
+
+    assert_eq!(
+        press.unwrap().action,
+        ActionConfig::Exec(vec!["dictate".to_string(), "start".to_string()])
+    );
+    assert_eq!(
+        release.unwrap().action,
+        ActionConfig::Exec(vec!["dictate".to_string(), "stop".to_string()])
+    );
+
+    // Default `on` omits to `Press`.
+    let w_ret = KeyCombo::parse("W-Return").unwrap();
+    assert_eq!(
+        validated
+            .lookup_keybind(&w_ret, TriggerPhase::Press)
+            .unwrap()
+            .action,
+        ActionConfig::Exec(vec!["foot".to_string()])
+    );
+    assert!(validated
+        .lookup_keybind(&w_ret, TriggerPhase::Release)
+        .is_none());
+}
+
+#[test]
+fn launcher_toml_candidate_chains_and_modes() {
+    let content = r#"
+launch = "confirm"
+
+"b" = "Brave || Google Chrome || Chromium"
+"t" = { app = "Foot || Alacritty", launch = "always" }
+"n" = { app = "Obsidian" }
+"#;
+    let table = parse_launcher_toml(content, Path::new("launch-app.toml")).unwrap();
+    assert_eq!(table.default_launch, LaunchMode::Confirm);
+    assert_eq!(table.entries.len(), 3);
+
+    let b = &table.entries["b"];
+    assert_eq!(b.candidates, vec!["Brave", "Google Chrome", "Chromium"]);
+    assert_eq!(b.launch, LaunchMode::Confirm);
+
+    let t = &table.entries["t"];
+    assert_eq!(t.candidates, vec!["Foot", "Alacritty"]);
+    assert_eq!(t.launch, LaunchMode::Always);
+
+    let n = &table.entries["n"];
+    assert_eq!(n.candidates, vec!["Obsidian"]);
+    assert_eq!(n.launch, LaunchMode::Confirm);
+
+    assert!(parse_candidate_chain("").is_err());
+    assert!(parse_candidate_chain("A || ").is_err());
+    assert!(parse_candidate_chain(" || B").is_err());
+
+    let bad_mode = "launch = \"sometimes\"\n\"a\" = \"Foot\"\n";
+    assert!(parse_launcher_toml(bad_mode, Path::new("launch-app.toml")).is_err());
+
+    let bad_table_field = "\"a\" = { app = \"Foot\", extra = 1 }\n";
+    assert!(parse_launcher_toml(bad_table_field, Path::new("launch-app.toml")).is_err());
+}
+
+#[test]
+fn launcher_file_via_launcher_and_outputs_sections() {
+    let dir = TempDir::new().unwrap();
+    let launch_path = write_file(
+        dir.path(),
+        "launch-app.toml",
+        "launch = \"never\"\n\"e\" = \"Zed || Neovim\"\n",
+    );
+    let other_path = write_file(
+        dir.path(),
+        "other-launch.toml",
+        "launch = \"always\"\n\"f\" = \"Foot\"\n",
+    );
+
+    // 1. `[launcher].file`
+    let cfg1 = write_file(
+        dir.path(),
+        "cfg1.toml",
+        "[launcher]\nfile = \"launch-app.toml\"\n",
+    );
+    let v1 = load_and_validate(&cfg1).unwrap();
+    assert_eq!(
+        v1.launcher_table.as_ref().unwrap().entries["e"].candidates,
+        vec!["Zed", "Neovim"]
+    );
+    assert!(v1
+        .watched_files()
+        .contains(&fs::canonicalize(&launch_path).unwrap()));
+
+    // 2. `[outputs].launcher_file`
+    let cfg2 = write_file(
+        dir.path(),
+        "cfg2.toml",
+        "[outputs]\nlauncher_file = \"launch-app.toml\"\n",
+    );
+    let v2 = load_and_validate(&cfg2).unwrap();
+    assert_eq!(
+        v2.launcher_table.as_ref().unwrap().default_launch,
+        LaunchMode::Never
+    );
+
+    // 3. Conflict between `[launcher].file` and `[outputs].launcher_file` fails cleanly
+    let cfg3 = write_file(
+        dir.path(),
+        "cfg3.toml",
+        "[launcher]\nfile = \"launch-app.toml\"\n[outputs]\nlauncher_file = \"other-launch.toml\"\n",
+    );
+    let errs = load_and_validate(&cfg3).unwrap_err();
+    assert!(errs.iter().any(|e| matches!(
+        e,
+        ConfigError::InvalidValue {
+            field: "outputs.launcher_file",
+            ..
+        }
+    )));
+
+    // Keep `other_path` used directly via `load_launcher_toml`
+    let direct = load_launcher_toml(&other_path).unwrap();
+    assert_eq!(direct.default_launch, LaunchMode::Always);
+}
+
+#[test]
+fn window_rule_regex_validation_and_matching() {
+    let bad_regex = r#"
+[[window_rule]]
+title = "[unclosed"
+always_on_top = true
+"#;
+    let errs = load_from_str(bad_regex, Path::new("/tmp/virtual/config.toml")).unwrap_err();
+    assert!(errs
+        .iter()
+        .any(|e| matches!(e, ConfigError::InvalidRegex { field: "title", .. })));
+
+    let empty_rule = "[[window_rule]]\nalways_on_top = true\n";
+    let errs2 = load_from_str(empty_rule, Path::new("/tmp/virtual/config.toml")).unwrap_err();
+    assert!(errs2.iter().any(|e| matches!(
+        e,
+        ConfigError::InvalidValue {
+            field: "window_rule",
+            ..
+        }
+    )));
+
+    let valid = r#"
+[[window_rule]]
+app_id = "^firefox$"
+title = "Picture-in-Picture"
+always_on_top = true
+inhibit_idle = true
+"#;
+    let cfg = load_from_str(valid, Path::new("/tmp/virtual/config.toml")).unwrap();
+    assert_eq!(
+        cfg.matching_window_rules(Some("firefox"), Some("Picture-in-Picture"))
+            .len(),
+        1
+    );
+    assert!(cfg
+        .matching_window_rules(Some("firefox"), Some("Home"))
+        .is_empty());
+    assert!(cfg
+        .matching_window_rules(Some("chromium"), Some("Picture-in-Picture"))
+        .is_empty());
+}
+
+#[test]
+fn expand_tilde_handles_home_prefix() {
+    let home = Path::new("/tmp/mock-home");
+    assert_eq!(expand_tilde_with_home("~", Some(home)), home);
+    assert_eq!(
+        expand_tilde_with_home("~/.config/cairn/extra.toml", Some(home)),
+        PathBuf::from("/tmp/mock-home/.config/cairn/extra.toml")
+    );
+    assert_eq!(
+        expand_tilde_with_home("relative/file.toml", Some(home)),
+        PathBuf::from("relative/file.toml")
+    );
+}
+
+#[test]
+fn example_config_toml_is_strictly_valid() {
+    let example_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/config.toml");
+    let validated = load_and_validate(&example_path).unwrap_or_else(|errs| {
+        panic!(
+            "examples/config.toml failed validation:\n{}",
+            format_errors(&errs)
+        )
+    });
+
+    assert_eq!(validated.config.general.decoration, DecorationMode::Client);
+    assert_eq!(validated.config.general.gap, 0);
+    assert_eq!(validated.config.general.workspaces, 4);
+    assert!(!validated.config.general.animations);
+    assert!(validated.config.xwayland.satellite);
+
+    // Check F19 has both press and release bindings.
+    let f19 = KeyCombo::parse("F19").unwrap();
+    let (press, release) = validated.keybinds_for_combo(&f19);
+    assert!(press.is_some());
+    assert!(release.is_some());
+
+    // Check MRU ping-pong and Cap+, . ; ' snapping.
+    let w_tab = KeyCombo::parse("W-Tab").unwrap();
+    assert_eq!(
+        validated
+            .lookup_keybind(&w_tab, TriggerPhase::Press)
+            .unwrap()
+            .action,
+        ActionConfig::MruPingPong
+    );
+    let cap_comma = KeyCombo::parse("C-W-A-comma").unwrap();
+    assert_eq!(
+        validated
+            .lookup_keybind(&cap_comma, TriggerPhase::Press)
+            .unwrap()
+            .action,
+        ActionConfig::Snap {
+            edge: EdgeConfig::Left
+        }
+    );
+}
