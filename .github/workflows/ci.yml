@@ -1,0 +1,144 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  portable-checks:
+    name: Portable crates (fmt, clippy, test)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Clippy (platform-agnostic crates)
+        run: cargo clippy -- -D warnings
+
+      - name: Test (platform-agnostic crates)
+        run: cargo test
+
+  nix-eval:
+    name: Nix flake check & NixOS module eval
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: DeterminateSystems/nix-installer-action@main
+
+      - name: Flake check (no build)
+        run: nix flake check --no-build --all-systems
+
+      - name: Evaluate Linux package derivations
+        run: |
+          set -euo pipefail
+          nix eval --raw .#packages.x86_64-linux.cairn.drvPath
+          echo ""
+          nix eval --raw .#packages.aarch64-linux.cairn.drvPath
+          echo ""
+
+      - name: Evaluate NixOS module (default & NVIDIA)
+        run: |
+          set -euo pipefail
+          nix eval --impure --json --expr '
+            let
+              flake = builtins.getFlake (toString ./.);
+              lib = flake.inputs.nixpkgs.lib;
+              evalCfg = nvidia: (lib.nixosSystem {
+                system = "x86_64-linux";
+                modules = [
+                  flake.nixosModules.default
+                  ({ ... }: {
+                    nixpkgs.overlays = [ flake.overlays.default ];
+                    nixpkgs.config.allowUnfree = nvidia;
+                    boot.loader.grub.enable = false;
+                    fileSystems."/" = {
+                      device = "nodev";
+                      fsType = "ext4";
+                    };
+                    system.stateVersion = "25.05";
+                    programs.cairn.enable = true;
+                    services.xserver.videoDrivers = lib.mkIf nvidia [ "nvidia" ];
+                    hardware.nvidia.open = lib.mkIf nvidia false;
+                  })
+                ];
+              }).config;
+              base = evalCfg false;
+              nv = evalCfg true;
+              nvidiaProfile = builtins.fromJSON nv.environment.etc."nvidia/nvidia-application-profiles-rc.d/50-cairn.json".text;
+            in
+            assert (builtins.filter (a: !a.assertion) base.assertions) == [];
+            assert (builtins.filter (a: !a.assertion) nv.assertions) == [];
+            assert base.services.displayManager.defaultSession == null;
+            assert nv.services.displayManager.defaultSession == null;
+            assert lib.any (p: (p.pname or "") == "cairn") base.services.displayManager.sessionPackages;
+            assert base.xdg.portal.enable == true;
+            assert base.xdg.portal.config.cairn.default == "gtk";
+            assert base.xdg.portal.config.cairn."org.freedesktop.impl.portal.ScreenCast" == "wlr";
+            assert base.xdg.portal.config.cairn."org.freedesktop.impl.portal.Screenshot" == "wlr";
+            assert !(base.environment.etc ? "nvidia/nvidia-application-profiles-rc.d/50-cairn.json");
+            assert (builtins.head nvidiaProfile.profiles).settings == [ { key = "GLVidHeapReuseRatio"; value = 0; } ];
+            {
+              defaultSession = base.services.displayManager.defaultSession;
+              portal = base.xdg.portal.config.cairn;
+              cairnSessionBindsTo = base.systemd.user.targets.cairn-session.bindsTo;
+              nvidiaProfileInstalled = nv.environment.etc ? "nvidia/nvidia-application-profiles-rc.d/50-cairn.json";
+            }
+          '
+
+  linux-build-and-test:
+    name: Linux build & test (${{ matrix.system }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: x86_64-linux
+            runner: ubuntu-latest
+          - system: aarch64-linux
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: DeterminateSystems/nix-installer-action@main
+
+      - name: Setup Cachix
+        if: env.CACHIX_AUTH_TOKEN != ''
+        uses: cachix/cachix-action@v16
+        with:
+          name: ${{ vars.CACHIX_CACHE_NAME || 'cairn' }}
+          authToken: ${{ env.CACHIX_AUTH_TOKEN }}
+
+      - name: Workspace clippy inside Nix devShell
+        run: nix develop --command cargo clippy --workspace -- -D warnings
+
+      - name: Workspace tests inside Nix devShell
+        run: nix develop --command cargo test --workspace
+
+      - name: Build Cairn package via Nix
+        run: nix build .#cairn --print-build-logs
+
+      - name: Verify installed session and portal files
+        run: |
+          set -euo pipefail
+          test -x result/bin/cairn
+          test -f result/share/wayland-sessions/cairn.desktop
+          test -f result/share/xdg-desktop-portal/cairn-portals.conf
