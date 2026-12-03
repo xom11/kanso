@@ -166,18 +166,20 @@ struct SurfaceData {
     consecutive_errors: u32,
 }
 
+type DrmDeviceOutputManager = DrmOutputManager<
+    GbmAllocator<DrmDeviceFd>,
+    GbmFramebufferExporter<DrmDeviceFd>,
+    Option<OutputPresentationFeedback>,
+    DrmDeviceFd,
+>;
+
 #[allow(clippy::large_enum_variant)]
 enum DeviceControl {
     Dormant {
         drm: DrmDevice,
     },
     Active {
-        drm_output_manager: DrmOutputManager<
-            GbmAllocator<DrmDeviceFd>,
-            GbmFramebufferExporter<DrmDeviceFd>,
-            Option<OutputPresentationFeedback>,
-            DrmDeviceFd,
-        >,
+        drm_output_manager: DrmDeviceOutputManager,
         render_node: Option<DrmNode>,
     },
 }
@@ -199,16 +201,7 @@ impl DeviceControl {
         }
     }
 
-    fn output_manager_mut(
-        &mut self,
-    ) -> Option<
-        &mut DrmOutputManager<
-            GbmAllocator<DrmDeviceFd>,
-            GbmFramebufferExporter<DrmDeviceFd>,
-            Option<OutputPresentationFeedback>,
-            DrmDeviceFd,
-        >,
-    > {
+    fn output_manager_mut(&mut self) -> Option<&mut DrmDeviceOutputManager> {
         match self {
             Self::Dormant { .. } => None,
             Self::Active {
@@ -887,11 +880,11 @@ fn build_active_device_control(
     backend: &mut DrmBackend,
     node: DrmNode,
     drm: DrmDevice,
-) -> std::result::Result<DeviceControl, (DrmDevice, anyhow::Error)> {
+) -> std::result::Result<DeviceControl, Box<(DrmDevice, anyhow::Error)>> {
     let drm_fd = drm.device_fd().clone();
     let gbm = match GbmDevice::new(drm_fd) {
         Ok(g) => g,
-        Err(err) => return Err((drm, anyhow!("GbmDevice::new failed: {err}"))),
+        Err(err) => return Err(Box::new((drm, anyhow!("GbmDevice::new failed: {err}")))),
     };
 
     let render_node = (|| -> Result<DrmNode, egl::Error> {
@@ -933,10 +926,10 @@ fn build_active_device_control(
     {
         existing_alloc
     } else {
-        return Err((
+        return Err(Box::new((
             drm,
             anyhow!("no render GPU allocator available for secondary card"),
-        ));
+        )));
     };
 
     let exporter = GbmFramebufferExporter::new(gbm.clone(), render_node.into());
@@ -1010,7 +1003,8 @@ impl KansoState<DrmBackend> {
         let control = if is_primary_gpu_node(self.backend.primary_gpu, node) {
             match build_active_device_control(&mut self.backend, node, drm) {
                 Ok(ctrl) => ctrl,
-                Err((_drm, err)) => {
+                Err(boxed) => {
+                    let (_drm, err) = *boxed;
                     self.handle.remove(registration_token);
                     return Err(err);
                 }
@@ -1063,7 +1057,8 @@ impl KansoState<DrmBackend> {
                         dev.control = active;
                         Ok(())
                     }
-                    Err((drm, err)) => {
+                    Err(boxed) => {
+                        let (drm, err) = *boxed;
                         dev.control = DeviceControl::Dormant { drm };
                         Err(err)
                     }

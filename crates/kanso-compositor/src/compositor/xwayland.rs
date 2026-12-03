@@ -28,7 +28,6 @@ const MAX_RESPAWNS_IN_WINDOW: usize = 5;
 
 #[derive(Debug)]
 struct ReservedX11Display {
-    display_num: u32,
     display: String,
     lock_path: PathBuf,
     fs_socket_path: PathBuf,
@@ -491,7 +490,6 @@ fn reserve_x11_display_in(
         }
 
         return Some(ReservedX11Display {
-            display_num: n,
             display: format!(":{n}"),
             lock_path,
             fs_socket_path,
@@ -554,7 +552,6 @@ mod tests {
         fs::write(tmp.path().join(".X0-lock"), "     12345\n").unwrap();
 
         let first = reserve_x11_display_in(tmp.path(), &sock_dir, 0..=4, false).unwrap();
-        assert_eq!(first.display_num, 1);
         assert_eq!(first.display, ":1");
         assert!(tmp.path().join(".X1-lock").exists());
         assert!(sock_dir.join("X1").exists());
@@ -563,7 +560,6 @@ mod tests {
 
         // Second reservation must skip :0 and :1 cleanly via O_CREAT|O_EXCL.
         let second = reserve_x11_display_in(tmp.path(), &sock_dir, 0..=4, false).unwrap();
-        assert_eq!(second.display_num, 2);
         assert_eq!(second.display, ":2");
 
         drop(first);
