@@ -99,13 +99,12 @@ in
         KANSO_GIT_REV = gitRev;
       };
 
-    postInstall =
-      lib.optionalString (withXwaylandSatellite && xwayland-satellite != null) ''
-        wrapProgram "$out/bin/kanso" \
-          --suffix PATH : "${lib.makeBinPath [xwayland-satellite]}"
-      ''
-      + ''
-        mkdir -p "$out/share/wayland-sessions" "$out/share/xdg-desktop-portal"
+    postInstall = let
+      wrapperBins = [dbus] ++ lib.optional (withXwaylandSatellite && xwayland-satellite != null) xwayland-satellite;
+    in ''
+      wrapProgram "$out/bin/kanso" \
+        --suffix PATH : "${lib.makeBinPath wrapperBins}"
+      mkdir -p "$out/share/wayland-sessions" "$out/share/xdg-desktop-portal"
 
         cat <<'EOF' > "$out/share/wayland-sessions/kanso.desktop"
         [Desktop Entry]
@@ -123,7 +122,7 @@ in
         org.freedesktop.impl.portal.ScreenCast=wlr
         org.freedesktop.impl.portal.Screenshot=wlr
         EOF
-      '';
+    '';
 
     passthru.providedSessions = ["kanso"];
 

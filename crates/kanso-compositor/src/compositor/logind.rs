@@ -13,7 +13,7 @@ use tracing::{debug, info, warn};
 
 use super::backend::BackendOps;
 use super::state::KansoState;
-use super::util::SpawnEnv;
+use super::util::{reset_child_signal_mask, SpawnEnv};
 
 /// Notifications received from `systemd-logind` over the system D-Bus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,44 +24,42 @@ pub enum LogindEvent {
 /// Bridges `systemd-logind` sleep/wake signals and inhibitors without adding D-Bus crate dependencies.
 #[derive(Debug)]
 pub struct LogindBridge {
-    busctl_child: Option<Child>,
-    busctl_thread: Option<JoinHandle<()>>,
+    monitor_child: Option<Child>,
+    monitor_thread: Option<JoinHandle<()>>,
     delay_child: Option<Child>,
     caffeine_child: Option<Child>,
     sleep_fallback_token: Option<RegistrationToken>,
 }
 
 impl LogindBridge {
-    /// Start `busctl` monitoring for `PrepareForSleep` and acquire initial sleep delay/caffeine locks.
+    /// Start `dbus-monitor` watching `PrepareForSleep` and acquire initial sleep delay/caffeine locks.
     pub fn start<B: BackendOps + 'static>(
         loop_handle: &LoopHandle<'static, KansoState<B>>,
         caffeine_inhibit: bool,
     ) -> Self {
         let mut bridge = Self {
-            busctl_child: None,
-            busctl_thread: None,
+            monitor_child: None,
+            monitor_thread: None,
             delay_child: None,
             caffeine_child: None,
             sleep_fallback_token: None,
         };
 
-        let mut cmd = Command::new("busctl");
+        let mut cmd = Command::new("dbus-monitor");
         cmd.args([
             "--system",
-            "monitor",
-            "--json=short",
-            "--match",
             "type='signal',sender='org.freedesktop.login1',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'",
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .process_group(0);
+        reset_child_signal_mask(&mut cmd);
 
         match cmd.spawn() {
             Ok(mut child) => {
                 let stdout = child.stdout.take();
-                bridge.busctl_child = Some(child);
+                bridge.monitor_child = Some(child);
 
                 if let Some(out) = stdout {
                     let (tx, rx) = channel::channel::<LogindEvent>();
@@ -75,13 +73,12 @@ impl LogindBridge {
                         match thread::Builder::new()
                             .name("kanso-logind-monitor".to_string())
                             .spawn(move || {
+                                let mut parser = DbusMonitorParser::default();
                                 let reader = BufReader::new(out);
                                 for line in reader.lines() {
                                     match line {
                                         Ok(raw) => {
-                                            if let Some(entering) =
-                                                parse_prepare_for_sleep_json(&raw)
-                                            {
+                                            if let Some(entering) = parser.feed_line(&raw) {
                                                 if tx
                                                     .send(LogindEvent::PrepareForSleep(entering))
                                                     .is_err()
@@ -91,14 +88,14 @@ impl LogindBridge {
                                             }
                                         }
                                         Err(err) => {
-                                            debug!(error = %err, "busctl monitor stream ended");
+                                            debug!(error = %err, "dbus-monitor stream ended");
                                             break;
                                         }
                                     }
                                 }
                                 debug!("logind PrepareForSleep monitor thread exiting");
                             }) {
-                            Ok(handle) => bridge.busctl_thread = Some(handle),
+                            Ok(handle) => bridge.monitor_thread = Some(handle),
                             Err(err) => {
                                 warn!(error = %err, "failed spawning logind monitor thread");
                             }
@@ -109,7 +106,7 @@ impl LogindBridge {
             Err(err) => {
                 warn!(
                     error = %err,
-                    "failed starting busctl logind monitor; sleep/wake hooks inactive"
+                    "failed starting dbus-monitor for logind; sleep/wake hooks inactive"
                 );
             }
         }
@@ -117,6 +114,13 @@ impl LogindBridge {
         bridge.acquire_delay_lock();
         bridge.sync_caffeine_inhibitor(caffeine_inhibit);
         bridge
+    }
+
+    /// Reap any exited managed child processes (`dbus-monitor` / `systemd-inhibit`) non-blockingly.
+    pub fn reap_exited(&mut self) {
+        let _ = is_child_running(&mut self.monitor_child);
+        let _ = is_child_running(&mut self.delay_child);
+        let _ = is_child_running(&mut self.caffeine_child);
     }
 
     /// Acquire a `sleep` delay inhibitor so `logind` waits for session locking before suspend.
@@ -138,6 +142,7 @@ impl LogindBridge {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
+        reset_child_signal_mask(&mut cmd);
 
         match cmd.spawn() {
             Ok(child) => {
@@ -267,8 +272,8 @@ impl LogindBridge {
     }
 
     fn cleanup_children(&mut self) {
-        kill_and_wait(&mut self.busctl_child);
-        if let Some(handle) = self.busctl_thread.take() {
+        kill_and_wait(&mut self.monitor_child);
+        if let Some(handle) = self.monitor_thread.take() {
             let _ = handle.join();
         }
         kill_and_wait(&mut self.delay_child);
@@ -302,6 +307,7 @@ pub fn run_before_wake_hook(hook: &str, env: &SpawnEnv) -> bool {
         .stderr(Stdio::null())
         .process_group(0);
     env.apply(&mut cmd);
+    reset_child_signal_mask(&mut cmd);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -362,21 +368,40 @@ pub fn run_before_wake_hook(hook: &str, env: &SpawnEnv) -> bool {
     }
 }
 
-pub(crate) fn parse_prepare_for_sleep_json(line: &str) -> Option<bool> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let val: serde_json::Value = serde_json::from_str(trimmed).ok()?;
-    if let Some(member) = val.get("member").and_then(|m| m.as_str()) {
-        if member != "PrepareForSleep" {
+/// Stateful line parser for `dbus-monitor --system` output watching `PrepareForSleep`.
+#[derive(Debug, Default)]
+pub(crate) struct DbusMonitorParser {
+    in_prepare_for_sleep: bool,
+}
+
+impl DbusMonitorParser {
+    pub(crate) fn feed_line(&mut self, line: &str) -> Option<bool> {
+        let is_header = !line.is_empty() && !line.starts_with(char::is_whitespace);
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
             return None;
         }
+        if is_header {
+            self.in_prepare_for_sleep = trimmed.starts_with("signal ")
+                && trimmed.contains("interface=org.freedesktop.login1.Manager")
+                && trimmed.contains("member=PrepareForSleep");
+            return None;
+        }
+        if !self.in_prepare_for_sleep {
+            return None;
+        }
+        match trimmed {
+            "boolean true" => {
+                self.in_prepare_for_sleep = false;
+                Some(true)
+            }
+            "boolean false" => {
+                self.in_prepare_for_sleep = false;
+                Some(false)
+            }
+            _ => None,
+        }
     }
-    val.get("payload")
-        .and_then(|p| p.get("data"))
-        .and_then(|d| d.get(0))
-        .and_then(|b| b.as_bool())
 }
 
 fn spawn_inhibit_block(what: &str) -> std::io::Result<Child> {
@@ -393,6 +418,7 @@ fn spawn_inhibit_block(what: &str) -> std::io::Result<Child> {
     .stdout(Stdio::null())
     .stderr(Stdio::null())
     .process_group(0);
+    reset_child_signal_mask(&mut cmd);
     cmd.spawn()
 }
 
@@ -429,14 +455,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_prepare_for_sleep_extracts_entering_and_resuming() {
-        let sleep_line = r#"{"type":"signal","interface":"org.freedesktop.login1.Manager","member":"PrepareForSleep","payload":{"type":"b","data":[true]}}"#;
-        let wake_line = r#"{"type":"signal","interface":"org.freedesktop.login1.Manager","member":"PrepareForSleep","payload":{"type":"b","data":[false]}}"#;
-        let other_line = r#"{"type":"signal","interface":"org.freedesktop.login1.Manager","member":"Lock","payload":{"type":"","data":[]}}"#;
+    fn dbus_monitor_parser_extracts_entering_and_resuming() {
+        let mut parser = DbusMonitorParser::default();
+        assert_eq!(
+            parser.feed_line(
+                "signal time=1796309165.30 sender=org.freedesktop.DBus -> destination=:1.107 path=/org/freedesktop/DBus; interface=org.freedesktop.DBus; member=NameAcquired"
+            ),
+            None
+        );
+        assert_eq!(parser.feed_line("   string \":1.107\""), None);
 
-        assert_eq!(parse_prepare_for_sleep_json(sleep_line), Some(true));
-        assert_eq!(parse_prepare_for_sleep_json(wake_line), Some(false));
-        assert_eq!(parse_prepare_for_sleep_json(other_line), None);
-        assert_eq!(parse_prepare_for_sleep_json("not json"), None);
+        assert_eq!(
+            parser.feed_line(
+                "signal time=1796309170.10 sender=:1.6 -> destination=(null destination) serial=401 path=/org/freedesktop/login1; interface=org.freedesktop.login1.Manager; member=PrepareForSleep"
+            ),
+            None
+        );
+        assert_eq!(parser.feed_line("   boolean true"), Some(true));
+        // Consumed after matching boolean; subsequent lines don't re-trigger.
+        assert_eq!(parser.feed_line("   boolean true"), None);
+
+        assert_eq!(
+            parser.feed_line(
+                "signal time=1796309200.50 sender=:1.6 -> destination=(null destination) serial=402 path=/org/freedesktop/login1; interface=org.freedesktop.login1.Manager; member=PrepareForSleep"
+            ),
+            None
+        );
+        assert_eq!(parser.feed_line("   boolean false"), Some(false));
+
+        assert_eq!(
+            parser.feed_line(
+                "signal time=1796309205.00 sender=:1.6 -> destination=(null destination) path=/org/freedesktop/login1; interface=org.freedesktop.login1.Manager; member=Lock"
+            ),
+            None
+        );
+        assert_eq!(parser.feed_line("   boolean true"), None);
     }
 }

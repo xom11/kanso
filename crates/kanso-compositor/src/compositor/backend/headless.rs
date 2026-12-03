@@ -11,7 +11,6 @@ use smithay::desktop::{Space, Window};
 use smithay::input::keyboard::LedState;
 use smithay::input::pointer::CursorImageStatus;
 use smithay::output::{Output, Subpixel};
-use smithay::reexports::calloop::signals::{Signal, Signals};
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::EventLoop;
 use smithay::reexports::pixman;
@@ -170,14 +169,7 @@ pub fn run(
         lock_surface: None,
     });
 
-    if let Ok(signals) = Signals::new(&[Signal::SIGINT, Signal::SIGTERM]) {
-        if let Err(err) = event_loop.handle().insert_source(signals, |evt, _, state| {
-            info!(signal = ?evt.signal(), "received shutdown signal");
-            state.request_quit();
-        }) {
-            warn!(error = %err, "failed registering signal handler");
-        }
-    }
+    super::register_signal_handlers(&event_loop.handle(), true);
 
     if let Some(ms) = exit_after_ms {
         let _ = event_loop.handle().insert_source(

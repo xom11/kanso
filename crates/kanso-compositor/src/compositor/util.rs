@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
 
 use kanso_config::{
@@ -8,7 +9,38 @@ use kanso_config::{
     WindowRuleConfig,
 };
 use kanso_core::{DecorationMode, Edge, OutputMode, ScaleRule, WindowRuleSpec, WorkspaceId};
+use nix::sys::signal::{sigprocmask, SigSet, SigmaskHow};
 use tracing::warn;
+
+static DETACHED_CHILDREN: Mutex<Vec<Child>> = Mutex::new(Vec::new());
+
+/// Restore an empty blocked-signal mask in spawned child processes before `exec`.
+///
+/// `calloop::signals::Signals` blocks `SIGINT`/`SIGTERM`/`SIGCHLD` on the compositor thread,
+/// which children would otherwise inherit across `fork`/`exec`.
+pub fn reset_child_signal_mask(cmd: &mut Command) {
+    // Safety: `SigSet::empty()` and `sigprocmask(SIG_SETMASK, ...)` are async-signal-safe and allocate-free.
+    unsafe {
+        cmd.pre_exec(|| {
+            let empty = SigSet::empty();
+            let _ = sigprocmask(SigmaskHow::SIG_SETMASK, Some(&empty), None);
+            Ok(())
+        });
+    }
+}
+
+/// Register a detached background child and reap any previously exited detached children.
+pub fn track_detached_child(child: Child) {
+    let mut children = lock_or_recover(&DETACHED_CHILDREN);
+    children.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
+    children.push(child);
+}
+
+/// Non-blockingly reap any detached background children that have terminated.
+pub fn reap_detached_children() {
+    let mut children = lock_or_recover(&DETACHED_CHILDREN);
+    children.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
+}
 
 /// Acquire a mutex guard cleanly without panicking if a previous holder panicked.
 pub fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -67,9 +99,11 @@ pub fn spawn_command(argv: &[String], env: &SpawnEnv) {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     env.apply(&mut cmd);
+    reset_child_signal_mask(&mut cmd);
 
-    if let Err(err) = cmd.spawn() {
-        warn!(program = %prog, error = %err, "failed to spawn command");
+    match cmd.spawn() {
+        Ok(child) => track_detached_child(child),
+        Err(err) => warn!(program = %prog, error = %err, "failed to spawn command"),
     }
 }
 
@@ -87,9 +121,11 @@ pub fn spawn_shell(command: &str, env: &SpawnEnv) {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     env.apply(&mut cmd);
+    reset_child_signal_mask(&mut cmd);
 
-    if let Err(err) = cmd.spawn() {
-        warn!(command = %trimmed, error = %err, "failed to spawn shell command");
+    match cmd.spawn() {
+        Ok(child) => track_detached_child(child),
+        Err(err) => warn!(command = %trimmed, error = %err, "failed to spawn shell command"),
     }
 }
 
@@ -289,5 +325,53 @@ mod tests {
             resolved.get(OsStr::new("XDG_SESSION_TYPE")),
             Some(&Some(OsStr::new("wayland")))
         );
+    }
+
+    #[test]
+    fn detached_child_reaper_reaps_finished_processes() {
+        let env = SpawnEnv::default();
+        spawn_command(&["true".to_string()], &env);
+
+        for _ in 0..50 {
+            reap_detached_children();
+            if lock_or_recover(&DETACHED_CHILDREN).is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        assert!(
+            lock_or_recover(&DETACHED_CHILDREN).is_empty(),
+            "expected exited detached children to be reaped"
+        );
+    }
+
+    #[test]
+    fn reset_child_signal_mask_clears_inherited_blocked_signals() {
+        use nix::sys::signal::Signal;
+
+        let mut old_mask = SigSet::empty();
+        let mut blocked = SigSet::empty();
+        blocked.add(Signal::SIGINT);
+        blocked.add(Signal::SIGTERM);
+        blocked.add(Signal::SIGCHLD);
+        sigprocmask(SigmaskHow::SIG_BLOCK, Some(&blocked), Some(&mut old_mask))
+            .expect("block signals");
+
+        let mut cmd = Command::new("grep");
+        cmd.args(["^SigBlk:", "/proc/self/status"]);
+        reset_child_signal_mask(&mut cmd);
+        let output = cmd.output();
+
+        let _ = sigprocmask(SigmaskHow::SIG_SETMASK, Some(&old_mask), None);
+
+        let output = output.expect("run child grep");
+        assert!(output.status.success());
+        let text = String::from_utf8_lossy(&output.stdout);
+        let hex = text
+            .split_whitespace()
+            .nth(1)
+            .expect("SigBlk value in /proc/self/status");
+        assert_eq!(hex, "0000000000000000");
     }
 }

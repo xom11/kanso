@@ -47,6 +47,7 @@ impl XwaylandSupervisor {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
+        super::util::reset_child_signal_mask(&mut cmd);
 
         let mut child = match cmd.spawn() {
             Ok(child) => child,

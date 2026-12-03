@@ -20,9 +20,10 @@ fn init_tracing() {
 }
 
 fn main() -> ExitCode {
-    init_tracing();
-
     let cli = Cli::parse();
+    if cli.command.is_none() || std::env::var_os("RUST_LOG").is_some() {
+        init_tracing();
+    }
 
     match cli.command {
         Some(Command::Validate { ref path }) => {

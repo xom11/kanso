@@ -151,6 +151,7 @@ fn run_best_effort(
     if let Some(disp) = x11_display {
         cmd.env("DISPLAY", disp);
     }
+    super::util::reset_child_signal_mask(&mut cmd);
     match cmd.status() {
         Ok(status) if !status.success() => {
             debug!(%program, code = ?status.code(), "session helper exited non-zero");
@@ -168,6 +169,7 @@ fn run_best_effort_simple(program: &str, args: &[&str]) {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    super::util::reset_child_signal_mask(&mut cmd);
     match cmd.status() {
         Ok(status) if !status.success() => {
             debug!(%program, ?args, code = ?status.code(), "session helper exited non-zero");

@@ -6,7 +6,10 @@ use kanso_config::{expand_tilde, LaunchMode, LauncherConfig};
 use kanso_core::{StackingManager, WindowId};
 use tracing::{debug, info, warn};
 
-use super::util::{executable_exists, spawn_command, spawn_shell, SpawnEnv};
+use super::util::{
+    executable_exists, reset_child_signal_mask, spawn_command, spawn_shell, track_detached_child,
+    SpawnEnv,
+};
 use crate::desktop::{DesktopCatalog, ResolvedApp};
 
 /// Result of evaluating a candidate launcher chain against running windows and config.
@@ -408,9 +411,13 @@ fn spawn_resolved_app(resolved: &ResolvedApp, env: &SpawnEnv) {
         }
     }
     env.apply(&mut cmd);
+    reset_child_signal_mask(&mut cmd);
 
-    if let Err(err) = cmd.spawn() {
-        warn!(app = %resolved.name, program = %prog, error = %err, "failed to spawn app");
+    match cmd.spawn() {
+        Ok(child) => track_detached_child(child),
+        Err(err) => {
+            warn!(app = %resolved.name, program = %prog, error = %err, "failed to spawn app");
+        }
     }
 }
 

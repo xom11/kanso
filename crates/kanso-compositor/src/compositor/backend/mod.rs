@@ -10,9 +10,12 @@ use smithay::desktop::Space;
 use smithay::desktop::Window;
 use smithay::input::keyboard::LedState;
 use smithay::output::Output;
+use smithay::reexports::calloop::signals::{Signal, Signals};
+use smithay::reexports::calloop::LoopHandle;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use tracing::{info, warn};
 
-use super::state::ManagedOutput;
+use super::state::{KansoState, ManagedOutput};
 
 /// Backend capabilities and control operations invoked by [`crate::compositor::state::KansoState`].
 pub trait BackendOps {
@@ -45,4 +48,38 @@ pub fn compute_frame_flags(hw: &HardwareConfig) -> FrameFlags {
         flags |= FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT;
     }
     flags
+}
+
+/// Register compositor signal handlers (`SIGINT`/`SIGTERM` shutdown and `SIGCHLD` reaping).
+pub fn register_signal_handlers<B: BackendOps + 'static>(
+    loop_handle: &LoopHandle<'static, KansoState<B>>,
+    log_shutdown: bool,
+) {
+    match Signals::new(&[Signal::SIGINT, Signal::SIGTERM, Signal::SIGCHLD]) {
+        Ok(signals) => {
+            if let Err(err) =
+                loop_handle.insert_source(signals, move |evt, _, state| match evt.signal() {
+                    Signal::SIGCHLD => {
+                        super::util::reap_detached_children();
+                        state.power.reap_lock_child();
+                        if let Some(ref mut logind) = state.logind {
+                            logind.reap_exited();
+                        }
+                    }
+                    Signal::SIGINT | Signal::SIGTERM => {
+                        if log_shutdown {
+                            info!(signal = ?evt.signal(), "received shutdown signal");
+                        }
+                        state.request_quit();
+                    }
+                    _ => {}
+                })
+            {
+                warn!(error = %err, "failed registering signal handler");
+            }
+        }
+        Err(err) => {
+            warn!(error = %err, "failed creating calloop signal source");
+        }
+    }
 }

@@ -10,7 +10,7 @@ use tracing::{debug, info, warn};
 
 use super::backend::BackendOps;
 use super::state::KansoState;
-use super::util::spawn_shell;
+use super::util::{reset_child_signal_mask, spawn_shell};
 
 /// Coordinates [`PowerStateMachine`], `calloop` idle timers, DPMS blanking, and locker/suspend hooks.
 #[derive(Debug)]
@@ -396,6 +396,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
                         .stdout(Stdio::null())
                         .stderr(Stdio::null());
                     env.apply(&mut cmd);
+                    reset_child_signal_mask(&mut cmd);
                     match cmd.spawn() {
                         Ok(child) => {
                             self.power.pending_lock_child = Some(child);

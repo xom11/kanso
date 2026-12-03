@@ -16,7 +16,6 @@ use smithay::desktop::{layer_map_for_output, Space, Window};
 use smithay::input::keyboard::LedState;
 use smithay::input::pointer::CursorImageStatus;
 use smithay::output::{Mode, Output, Subpixel};
-use smithay::reexports::calloop::signals::{Signal, Signals};
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::EventLoop;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
@@ -254,11 +253,7 @@ pub fn run(
         lock_surface: None,
     });
 
-    if let Ok(signals) = Signals::new(&[Signal::SIGINT, Signal::SIGTERM]) {
-        let _ = event_loop.handle().insert_source(signals, |_, _, state| {
-            state.request_quit();
-        });
-    }
+    super::register_signal_handlers(&event_loop.handle(), false);
 
     if let Some(ms) = exit_after_ms {
         let _ = event_loop.handle().insert_source(
