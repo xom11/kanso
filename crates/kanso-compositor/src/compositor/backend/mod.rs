@@ -76,6 +76,8 @@ pub fn register_signal_handlers<B: BackendOps + 'static>(
                 })
             {
                 warn!(error = %err, "failed registering signal handler");
+            } else {
+                super::util::reap_detached_children();
             }
         }
         Err(err) => {

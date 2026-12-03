@@ -51,6 +51,7 @@ impl BackendKind {
 
 /// Entrypoint for running the Linux Wayland compositor.
 pub fn run(cli: Cli) -> Result<()> {
+    util::block_compositor_signals();
     let backend_kind = BackendKind::resolve(&cli);
     let (config, config_path) = load_initial_config(cli.config.as_deref())?;
 

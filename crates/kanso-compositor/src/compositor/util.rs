@@ -14,6 +14,21 @@ use tracing::warn;
 
 static DETACHED_CHILDREN: Mutex<Vec<Child>> = Mutex::new(Vec::new());
 
+/// Block compositor-managed signals (`SIGINT`, `SIGTERM`, `SIGCHLD`) on the current thread.
+///
+/// Must be invoked while the compositor process is still single-threaded so every spawned
+/// helper thread inherits the blocked mask and `calloop::signals::Signals` receives signals
+/// deterministically via `signalfd`.
+pub fn block_compositor_signals() {
+    let mut mask = SigSet::empty();
+    mask.add(nix::sys::signal::Signal::SIGINT);
+    mask.add(nix::sys::signal::Signal::SIGTERM);
+    mask.add(nix::sys::signal::Signal::SIGCHLD);
+    if let Err(err) = sigprocmask(SigmaskHow::SIG_BLOCK, Some(&mask), None) {
+        warn!(error = %err, "failed blocking compositor signals");
+    }
+}
+
 /// Restore an empty blocked-signal mask in spawned child processes before `exec`.
 ///
 /// `calloop::signals::Signals` blocks `SIGINT`/`SIGTERM`/`SIGCHLD` on the compositor thread,

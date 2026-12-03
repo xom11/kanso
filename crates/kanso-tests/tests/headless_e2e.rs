@@ -162,6 +162,10 @@ impl ChildGuard {
     fn take(&mut self) -> Option<Child> {
         self.child.take()
     }
+
+    fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
+    }
 }
 
 impl Drop for ChildGuard {
@@ -286,6 +290,10 @@ impl HeadlessCompositor {
 
     fn read_log(&self) -> String {
         fs::read_to_string(&self.log_path).unwrap_or_default()
+    }
+
+    fn pid(&self) -> Option<u32> {
+        self.guard.pid()
     }
 
     fn connect_ipc(&self) -> Result<IpcClient> {
@@ -2186,6 +2194,87 @@ fn headless_native_launcher_focus_cycle_toggle_and_confirm_launch() -> Result<()
         launched,
         "expected `{}` to appear with \"launched\" after second confirm press",
         marker_file.display()
+    );
+
+    // Verify every compositor thread blocks SIGINT | SIGTERM | SIGCHLD (0x14002)
+    // and the exited Demo Marker child is reaped without leaving zombies.
+    let kanso_pid = compositor.pid().context("compositor pid missing")?;
+    const EXPECTED_SIGBLK: u64 = 0x14002;
+    let task_dir = PathBuf::from(format!("/proc/{kanso_pid}/task"));
+    let mut thread_count = 0usize;
+    for entry in fs::read_dir(&task_dir)
+        .with_context(|| format!("read compositor threads in `{}`", task_dir.display()))?
+    {
+        let entry = entry?;
+        let status_path = entry.path().join("status");
+        let status_text = fs::read_to_string(&status_path)
+            .with_context(|| format!("read `{}`", status_path.display()))?;
+        let sigblk_hex = status_text
+            .lines()
+            .find_map(|line| line.strip_prefix("SigBlk:"))
+            .map(str::trim)
+            .with_context(|| format!("SigBlk missing in `{}`", status_path.display()))?;
+        let mask = u64::from_str_radix(sigblk_hex, 16).with_context(|| {
+            format!("parse SigBlk `{sigblk_hex}` in `{}`", status_path.display())
+        })?;
+        assert_eq!(
+            mask & EXPECTED_SIGBLK,
+            EXPECTED_SIGBLK,
+            "thread `{}` has unblocked compositor signal(s) (SigBlk={sigblk_hex})",
+            entry.file_name().to_string_lossy()
+        );
+        thread_count += 1;
+    }
+    assert!(thread_count > 0, "expected at least one compositor thread");
+
+    // Allow the fast shell script a brief window to finish exit(0) and verify
+    // zero zombie children (and no lingering `/bin/sh` child) remain under kanso.
+    thread::sleep(Duration::from_millis(75));
+    let reap_deadline = Instant::now() + Duration::from_secs(2);
+    let mut leftover_children = Vec::new();
+    while Instant::now() < reap_deadline {
+        leftover_children.clear();
+        for entry in fs::read_dir("/proc").context("scan /proc for child states")? {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            let name = entry.file_name();
+            let Some(pid_str) = name.to_str() else {
+                continue;
+            };
+            if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            let Some(rparen) = stat.rfind(')') else {
+                continue;
+            };
+            let comm = stat
+                .find('(')
+                .map(|lparen| &stat[lparen + 1..rparen])
+                .unwrap_or("");
+            let mut rest = stat[rparen + 1..].split_whitespace();
+            let Some(proc_state) = rest.next() else {
+                continue;
+            };
+            let Some(Ok(ppid)) = rest.next().map(str::parse::<u32>) else {
+                continue;
+            };
+            if ppid == kanso_pid && (proc_state == "Z" || comm == "sh") {
+                leftover_children.push(format!("{pid_str}:{comm}:{proc_state}"));
+            }
+        }
+        if leftover_children.is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        leftover_children.is_empty(),
+        "expected launched children of kanso (pid {kanso_pid}) to be reaped cleanly, found {leftover_children:?}"
     );
 
     drop(events);
