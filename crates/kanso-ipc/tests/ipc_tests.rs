@@ -4,12 +4,12 @@ use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::thread;
 
+use clap::Parser;
 use kanso_ipc::{
     decode_line, discover_socket_path, encode_line, format_response, read_bounded_line, send_once,
     Event, IpcClient, IpcError, MsgArgs, MsgCommand, OutputInfo, Request, Response, WindowInfo,
     WorkspaceInfo, PROTOCOL_VERSION,
 };
-use clap::Parser;
 
 #[test]
 fn request_response_event_json_round_trip() {

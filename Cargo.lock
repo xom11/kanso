@@ -192,88 +192,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
-name = "cairn-compositor"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bitflags 2.13.2",
- "cairn-config",
- "cairn-core",
- "cairn-ipc",
- "calloop",
- "calloop-wayland-source",
- "clap",
- "directories",
- "input",
- "libdisplay-info",
- "nix 0.30.1",
- "notify",
- "sd-notify",
- "serde",
- "serde_json",
- "smithay",
- "smithay-drm-extras",
- "thiserror 2.0.21",
- "tracing",
- "tracing-subscriber",
- "wayland-backend",
- "wayland-protocols",
- "wayland-protocols-misc",
- "wayland-protocols-wlr",
- "wayland-server",
- "xcursor",
- "xkbcommon",
-]
-
-[[package]]
-name = "cairn-config"
-version = "0.1.0"
-dependencies = [
- "glob",
- "regex",
- "serde",
- "tempfile",
- "thiserror 2.0.21",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "cairn-core"
-version = "0.1.0"
-dependencies = [
- "regex",
- "serde",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "cairn-ipc"
-version = "0.1.0"
-dependencies = [
- "clap",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "cairn-tests"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "cairn-config",
- "cairn-core",
- "cairn-ipc",
- "calloop",
- "serde_json",
- "tempfile",
- "wayland-client",
- "wayland-protocols",
- "wayland-protocols-wlr",
-]
-
-[[package]]
 name = "calloop"
 version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -871,6 +789,88 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "kanso-compositor"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bitflags 2.13.2",
+ "calloop",
+ "calloop-wayland-source",
+ "clap",
+ "directories",
+ "input",
+ "kanso-config",
+ "kanso-core",
+ "kanso-ipc",
+ "libdisplay-info",
+ "nix 0.30.1",
+ "notify",
+ "sd-notify",
+ "serde",
+ "serde_json",
+ "smithay",
+ "smithay-drm-extras",
+ "thiserror 2.0.21",
+ "tracing",
+ "tracing-subscriber",
+ "wayland-backend",
+ "wayland-protocols",
+ "wayland-protocols-misc",
+ "wayland-protocols-wlr",
+ "wayland-server",
+ "xcursor",
+ "xkbcommon",
+]
+
+[[package]]
+name = "kanso-config"
+version = "0.1.0"
+dependencies = [
+ "glob",
+ "regex",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "kanso-core"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "kanso-ipc"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "kanso-tests"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "calloop",
+ "kanso-config",
+ "kanso-core",
+ "kanso-ipc",
+ "serde_json",
+ "tempfile",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-wlr",
 ]
 
 [[package]]
