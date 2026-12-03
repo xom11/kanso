@@ -3,9 +3,9 @@ use std::path::{Path, PathBuf};
 
 use kanso_config::{
     expand_tilde_with_home, format_errors, load_and_validate, load_from_str, load_launcher_toml,
-    parse_candidate_chain, parse_launcher_toml, ActionConfig, ConfigError, DecorationMode,
-    EdgeConfig, KeyCombo, LaunchMode, Modifiers, MruScope, OutputModeConfig, ScrollMethod,
-    TriggerPhase,
+    parse_candidate_chain, parse_launcher_toml, ActionConfig, AutostartCommand, AutostartConfig,
+    ConfigError, DecorationMode, EdgeConfig, KeyCombo, LaunchMode, Modifiers, MruScope,
+    OutputModeConfig, ScrollMethod, TriggerPhase,
 };
 use tempfile::TempDir;
 
@@ -67,6 +67,9 @@ fn empty_config_uses_exact_defaults() {
     assert!(cfg.xwayland.satellite);
     assert_eq!(cfg.xwayland.binary, "xwayland-satellite");
     assert!(cfg.launcher.is_none());
+    assert!(cfg.env.is_empty());
+    assert!(cfg.autostart.is_empty());
+    assert!(validated.autostart.is_empty());
 }
 
 #[test]
@@ -87,6 +90,7 @@ fn unknown_fields_rejected_everywhere() {
         "[[keybind]]\nkey = \"W-1\"\naction = { send_to_workspace = { workspace = 1, bogus = true } }\n",
         "[[keybind]]\nkey = \"W-p\"\naction = { launch_app = { candidates = [\"foot\"], extra = 1 } }\n",
         "[[window_rule]]\napp_id = \"foot\"\nopacity = 0.9\n",
+        "[[autostart]]\nexec = [\"swaync\"]\nextra = true\n",
     ];
 
     for raw in cases {
@@ -542,6 +546,19 @@ fn example_config_toml_is_strictly_valid() {
     assert_eq!(validated.config.general.workspaces, 4);
     assert!(!validated.config.general.animations);
     assert!(validated.config.xwayland.satellite);
+    assert_eq!(
+        validated
+            .config
+            .env
+            .get("XCURSOR_THEME")
+            .map(String::as_str),
+        Some("Adwaita")
+    );
+    assert_eq!(
+        validated.config.env.get("XCURSOR_SIZE").map(String::as_str),
+        Some("24")
+    );
+    assert!(validated.autostart.is_empty());
 
     // Check F19 has both press and release bindings.
     let f19 = KeyCombo::parse("F19").unwrap();
@@ -568,4 +585,224 @@ fn example_config_toml_is_strictly_valid() {
             edge: EdgeConfig::Left
         }
     );
+}
+
+#[test]
+fn env_parsing_and_include_override_order() {
+    let dir = TempDir::new().unwrap();
+    write_file(
+        dir.path(),
+        "conf.d/01-base.toml",
+        r#"
+[env]
+XCURSOR_THEME = "Breeze"
+XCURSOR_SIZE = "24"
+EMPTY_ALLOWED = ""
+include = "literal_env_value"
+"#,
+    );
+    write_file(
+        dir.path(),
+        "conf.d/02-override.toml",
+        r#"
+[env]
+XCURSOR_SIZE = "32"
+QT_QPA_PLATFORM = "wayland"
+"#,
+    );
+    let root = write_file(
+        dir.path(),
+        "config.toml",
+        r#"
+include = ["conf.d/*.toml"]
+
+[env]
+XCURSOR_THEME = "Adwaita"
+MOZ_ENABLE_WAYLAND = "1"
+"#,
+    );
+
+    let validated = load_and_validate(&root).unwrap();
+    assert_eq!(validated.config.env.len(), 6);
+    assert_eq!(validated.config.env["XCURSOR_THEME"], "Adwaita");
+    assert_eq!(validated.config.env["XCURSOR_SIZE"], "32");
+    assert_eq!(validated.config.env["EMPTY_ALLOWED"], "");
+    assert_eq!(validated.config.env["include"], "literal_env_value");
+    assert_eq!(validated.config.env["QT_QPA_PLATFORM"], "wayland");
+    assert_eq!(validated.config.env["MOZ_ENABLE_WAYLAND"], "1");
+}
+
+#[test]
+fn env_rejects_invalid_keys_and_nul_values() {
+    let invalid_cases = [
+        "[env]\n\"\" = \"val\"\n",
+        "[env]\n\"   \" = \"val\"\n",
+        "[env]\n\"FOO=BAR\" = \"val\"\n",
+        "[env]\n\"FOO\\u0000BAR\" = \"val\"\n",
+        "[env]\nFOO = \"bad\\u0000val\"\n",
+    ];
+
+    for raw in invalid_cases {
+        let errs = load_from_str(raw, Path::new("/tmp/virtual/config.toml"))
+            .expect_err(&format!("expected env validation error for:\n{raw}"));
+        assert!(
+            errs.iter()
+                .any(|e| matches!(e, ConfigError::InvalidValue { field: "env", .. })),
+            "expected InvalidValue on `env` for:\n{raw}\ngot: {errs:?}"
+        );
+    }
+
+    // Invalid `[env]` key in an included file reports the included file's path.
+    let dir = TempDir::new().unwrap();
+    let bad_inc = write_file(
+        dir.path(),
+        "conf.d/bad-env.toml",
+        "[env]\n\"BAD=KEY\" = \"1\"\n",
+    );
+    let root = write_file(
+        dir.path(),
+        "config.toml",
+        "include = [\"conf.d/bad-env.toml\"]\n",
+    );
+    let errs = load_and_validate(&root).unwrap_err();
+    let canonical_bad = fs::canonicalize(&bad_inc).unwrap();
+    assert!(errs.iter().any(|e| matches!(
+        e,
+        ConfigError::InvalidValue {
+            path,
+            field: "env",
+            ..
+        } if path == &canonical_bad
+    )));
+}
+
+#[test]
+fn autostart_exec_exec_shell_and_include_ordering() {
+    let dir = TempDir::new().unwrap();
+    write_file(
+        dir.path(),
+        "conf.d/01-base.toml",
+        r##"
+[[autostart]]
+exec = ["swaybg", "-m", "fill", "-c", "#1e1e2e"]
+"##,
+    );
+    write_file(
+        dir.path(),
+        "conf.d/02-extra.toml",
+        r#"
+[[autostart]]
+exec_shell = "wl-paste --watch cliphist store"
+"#,
+    );
+    let root = write_file(
+        dir.path(),
+        "config.toml",
+        r#"
+include = ["conf.d/*.toml"]
+
+[[autostart]]
+exec = ["swaync"]
+"#,
+    );
+
+    let validated = load_and_validate(&root).unwrap();
+    assert_eq!(
+        validated.config.autostart,
+        vec![
+            AutostartConfig {
+                exec: vec![
+                    "swaybg".to_string(),
+                    "-m".to_string(),
+                    "fill".to_string(),
+                    "-c".to_string(),
+                    "#1e1e2e".to_string(),
+                ],
+                exec_shell: None,
+            },
+            AutostartConfig {
+                exec: Vec::new(),
+                exec_shell: Some("wl-paste --watch cliphist store".to_string()),
+            },
+            AutostartConfig {
+                exec: vec!["swaync".to_string()],
+                exec_shell: None,
+            },
+        ]
+    );
+    assert_eq!(
+        validated.autostart,
+        vec![
+            AutostartCommand::Exec(vec![
+                "swaybg".to_string(),
+                "-m".to_string(),
+                "fill".to_string(),
+                "-c".to_string(),
+                "#1e1e2e".to_string(),
+            ]),
+            AutostartCommand::ExecShell("wl-paste --watch cliphist store".to_string()),
+            AutostartCommand::Exec(vec!["swaync".to_string()]),
+        ]
+    );
+}
+
+#[test]
+fn autostart_rejects_invalid_combinations() {
+    let cases = [
+        (
+            "[[autostart]]\nexec = [\"swaync\"]\nexec_shell = \"swaync\"\n",
+            "autostart",
+        ),
+        (
+            "[[autostart]]\nexec = []\nexec_shell = \"swaync\"\n",
+            "autostart",
+        ),
+        (
+            "[[autostart]]\nexec = [\"swaync\"]\nexec_shell = \"\"\n",
+            "autostart",
+        ),
+        ("[[autostart]]\n", "autostart"),
+        ("[[autostart]]\nexec = []\n", "autostart.exec"),
+        ("[[autostart]]\nexec = [\"\"]\n", "autostart.exec"),
+        (
+            "[[autostart]]\nexec = [\"   \", \"--arg\"]\n",
+            "autostart.exec",
+        ),
+        ("[[autostart]]\nexec_shell = \"\"\n", "autostart.exec_shell"),
+        (
+            "[[autostart]]\nexec_shell = \"   \"\n",
+            "autostart.exec_shell",
+        ),
+    ];
+
+    for (raw, expected_field) in cases {
+        let errs = load_from_str(raw, Path::new("/tmp/virtual/config.toml"))
+            .expect_err(&format!("expected autostart validation error for:\n{raw}"));
+        assert!(
+            errs.iter().any(|e| matches!(
+                e,
+                ConfigError::InvalidValue { field, .. } if *field == expected_field
+            )),
+            "expected InvalidValue `{expected_field}` for:\n{raw}\ngot: {errs:?}"
+        );
+    }
+
+    // Invalid `[[autostart]]` in an included file reports the included file's path.
+    let dir = TempDir::new().unwrap();
+    let bad_inc = write_file(dir.path(), "conf.d/bad-autostart.toml", "[[autostart]]\n");
+    let root = write_file(
+        dir.path(),
+        "config.toml",
+        "include = [\"conf.d/bad-autostart.toml\"]\n",
+    );
+    let errs = load_and_validate(&root).unwrap_err();
+    let canonical_bad = fs::canonicalize(&bad_inc).unwrap();
+    assert!(errs.iter().any(|e| matches!(
+        e,
+        ConfigError::InvalidValue {
+            path,
+            field: "autostart",
+            ..
+        } if path == &canonical_bad
+    )));
 }

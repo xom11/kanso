@@ -16,10 +16,11 @@ pub use launcher::{
 };
 pub use loader::{expand_tilde, expand_tilde_with_home, load_and_validate, load_from_str};
 pub use schema::{
-    ActionConfig, Config, DecorationMode, EdgeConfig, GeneralConfig, HardwareConfig, IdleConfig,
-    InputConfig, KeybindConfig, KeyboardConfig, MruScope, OutputModeConfig, OutputsConfig,
-    PointerConfig, ScaleRuleConfig, ScrollMethod, TouchpadConfig, ValidatedConfig,
-    ValidatedKeybind, ValidatedWindowRule, WindowRuleConfig, XwaylandConfig,
+    ActionConfig, AutostartCommand, AutostartConfig, Config, DecorationMode, EdgeConfig,
+    GeneralConfig, HardwareConfig, IdleConfig, InputConfig, KeybindConfig, KeyboardConfig,
+    MruScope, OutputModeConfig, OutputsConfig, PointerConfig, ScaleRuleConfig, ScrollMethod,
+    TouchpadConfig, ValidatedConfig, ValidatedKeybind, ValidatedWindowRule, WindowRuleConfig,
+    XwaylandConfig,
 };
 
 pub fn version() -> &'static str {

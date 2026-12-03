@@ -60,6 +60,7 @@ pub enum EdgeConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub include: Vec<String>,
+    pub env: BTreeMap<String, String>,
     pub general: GeneralConfig,
     pub input: InputConfig,
     pub outputs: OutputsConfig,
@@ -67,6 +68,7 @@ pub struct Config {
     pub hardware: HardwareConfig,
     pub xwayland: XwaylandConfig,
     pub launcher: Option<LauncherConfig>,
+    pub autostart: Vec<AutostartConfig>,
     pub keybind: Vec<KeybindConfig>,
     pub window_rule: Vec<WindowRuleConfig>,
 }
@@ -273,6 +275,14 @@ impl Default for XwaylandConfig {
     }
 }
 
+/// `[[autostart]]` entry executed once when Kanso starts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AutostartConfig {
+    pub exec: Vec<String>,
+    pub exec_shell: Option<String>,
+}
+
 /// `[[keybind]]` entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -329,6 +339,14 @@ pub struct WindowRuleConfig {
     pub inhibit_idle: Option<bool>,
 }
 
+/// Validated startup command derived from an `[[autostart]]` entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutostartCommand {
+    Exec(Vec<String>),
+    ExecShell(String),
+}
+
 /// Parsed and validated keybind with its source config file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedKeybind {
@@ -373,6 +391,7 @@ impl ValidatedWindowRule {
 #[derive(Debug, Clone)]
 pub struct ValidatedConfig {
     pub config: Config,
+    pub autostart: Vec<AutostartCommand>,
     pub keybinds: Vec<ValidatedKeybind>,
     pub(crate) keybind_index: BTreeMap<(KeyCombo, TriggerPhase), usize>,
     pub window_rules: Vec<ValidatedWindowRule>,

@@ -14,6 +14,12 @@ include = [
     # "~/dotfiles/kanso-host.toml",
 ]
 
+[env]
+# Session environment variables propagated to compositor-spawned processes.
+# Later includes and the main config override earlier keys.
+XCURSOR_THEME = "Adwaita"
+XCURSOR_SIZE = "24"
+
 [general]
 # CSD-first stacking with 0 px gaps and instant geometry transitions.
 decoration = "client"   # "client" | "server"
@@ -90,6 +96,19 @@ binary = "xwayland-satellite"
 # file = "launch-app.toml"
 # command_template = "gtk-launch {app}"
 default_launch = "confirm"
+
+# --- Autostart Commands ---
+# Executed once at compositor startup in include order.
+# Each `[[autostart]]` entry must specify exactly one of `exec` or `exec_shell`.
+#
+# [[autostart]]
+# exec = ["swaybg", "-m", "fill", "-c", "#1e1e2e"]
+#
+# [[autostart]]
+# exec = ["swaync"]
+#
+# [[autostart]]
+# exec_shell = "wl-paste --watch cliphist store"
 
 # --- Window Switching (True MRU Ping-Pong) ---
 

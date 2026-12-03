@@ -8,7 +8,10 @@ use regex::Regex;
 use crate::error::ConfigError;
 use crate::keybind::{KeyCombo, TriggerPhase};
 use crate::launcher::load_launcher_toml;
-use crate::schema::{ActionConfig, Config, ValidatedConfig, ValidatedKeybind, ValidatedWindowRule};
+use crate::schema::{
+    ActionConfig, AutostartCommand, AutostartConfig, Config, ValidatedConfig, ValidatedKeybind,
+    ValidatedWindowRule,
+};
 
 /// Expand a leading `~` or `~/` using `HOME` (or `USERPROFILE` on Windows).
 pub fn expand_tilde(raw: &str) -> PathBuf {
@@ -50,6 +53,8 @@ struct LoadState {
     completed: HashSet<PathBuf>,
     loaded_files: Vec<PathBuf>,
     merged: toml::Table,
+    env_sources: BTreeMap<String, PathBuf>,
+    autostart_sources: Vec<PathBuf>,
     keybind_sources: Vec<PathBuf>,
     rule_sources: Vec<PathBuf>,
     errors: Vec<ConfigError>,
@@ -74,6 +79,8 @@ pub fn load_and_validate(path: &Path) -> Result<ValidatedConfig, Vec<ConfigError
         completed: HashSet::new(),
         loaded_files: Vec::new(),
         merged: toml::Table::new(),
+        env_sources: BTreeMap::new(),
+        autostart_sources: Vec::new(),
         keybind_sources: Vec::new(),
         rule_sources: Vec::new(),
         errors: Vec::new(),
@@ -89,6 +96,8 @@ pub fn load_and_validate(path: &Path) -> Result<ValidatedConfig, Vec<ConfigError
         state.merged,
         &canonical_root,
         state.loaded_files,
+        state.env_sources,
+        state.autostart_sources,
         state.keybind_sources,
         state.rule_sources,
         state.errors,
@@ -123,6 +132,8 @@ pub fn load_from_str(
         completed: HashSet::new(),
         loaded_files: vec![virtual_path.to_path_buf()],
         merged: toml::Table::new(),
+        env_sources: BTreeMap::new(),
+        autostart_sources: Vec::new(),
         keybind_sources: Vec::new(),
         rule_sources: Vec::new(),
         errors: Vec::new(),
@@ -131,9 +142,15 @@ pub fn load_from_str(
     process_includes(&table, virtual_path, &mut state);
     state.visit_stack.pop();
 
+    record_env_sources(&table, virtual_path, &mut state.env_sources);
+    let autostart_count = count_array_len(&table, "autostart");
     let keybind_count = count_array_len(&table, "keybind");
     let rule_count = count_array_len(&table, "window_rule");
-    deep_merge_tables(&mut state.merged, table, true);
+    deep_merge_tables(&mut state.merged, table, true, true);
+    state.autostart_sources.extend(std::iter::repeat_n(
+        virtual_path.to_path_buf(),
+        autostart_count,
+    ));
     state.keybind_sources.extend(std::iter::repeat_n(
         virtual_path.to_path_buf(),
         keybind_count,
@@ -150,6 +167,8 @@ pub fn load_from_str(
         state.merged,
         virtual_path,
         state.loaded_files,
+        state.env_sources,
+        state.autostart_sources,
         state.keybind_sources,
         state.rule_sources,
         state.errors,
@@ -206,9 +225,15 @@ fn load_file_recursive(canonical_path: &Path, is_root: bool, state: &mut LoadSta
     state.completed.insert(canonical_path.to_path_buf());
     state.loaded_files.push(canonical_path.to_path_buf());
 
+    record_env_sources(&table, canonical_path, &mut state.env_sources);
+    let autostart_count = count_array_len(&table, "autostart");
     let keybind_count = count_array_len(&table, "keybind");
     let rule_count = count_array_len(&table, "window_rule");
-    deep_merge_tables(&mut state.merged, table, is_root);
+    deep_merge_tables(&mut state.merged, table, is_root, true);
+    state.autostart_sources.extend(std::iter::repeat_n(
+        canonical_path.to_path_buf(),
+        autostart_count,
+    ));
     state.keybind_sources.extend(std::iter::repeat_n(
         canonical_path.to_path_buf(),
         keybind_count,
@@ -293,6 +318,18 @@ fn process_includes(table: &toml::Table, current_file: &Path, state: &mut LoadSt
     }
 }
 
+fn record_env_sources(
+    table: &toml::Table,
+    source: &Path,
+    env_sources: &mut BTreeMap<String, PathBuf>,
+) {
+    if let Some(toml::Value::Table(env_tbl)) = table.get("env") {
+        for key in env_tbl.keys() {
+            env_sources.insert(key.clone(), source.to_path_buf());
+        }
+    }
+}
+
 fn count_array_len(table: &toml::Table, key: &str) -> usize {
     match table.get(key) {
         Some(toml::Value::Array(items)) => items.len(),
@@ -300,13 +337,21 @@ fn count_array_len(table: &toml::Table, key: &str) -> usize {
     }
 }
 
-fn deep_merge_tables(base: &mut toml::Table, overlay: toml::Table, keep_include: bool) {
+fn deep_merge_tables(
+    base: &mut toml::Table,
+    overlay: toml::Table,
+    keep_include: bool,
+    is_top_level: bool,
+) {
     for (key, value) in overlay {
-        if key == "include" && !keep_include {
+        if is_top_level && key == "include" && !keep_include {
             continue;
         }
 
-        if (key == "keybind" || key == "window_rule") && value.is_array() {
+        if is_top_level
+            && (key == "keybind" || key == "window_rule" || key == "autostart")
+            && value.is_array()
+        {
             match (base.get_mut(&key), value) {
                 (Some(toml::Value::Array(existing)), toml::Value::Array(extra)) => {
                     existing.extend(extra);
@@ -321,7 +366,7 @@ fn deep_merge_tables(base: &mut toml::Table, overlay: toml::Table, keep_include:
 
         match (base.get_mut(&key), value) {
             (Some(toml::Value::Table(existing_tbl)), toml::Value::Table(overlay_tbl)) => {
-                deep_merge_tables(existing_tbl, overlay_tbl, keep_include);
+                deep_merge_tables(existing_tbl, overlay_tbl, keep_include, false);
             }
             (_, val) => {
                 base.insert(key, val);
@@ -330,14 +375,25 @@ fn deep_merge_tables(base: &mut toml::Table, overlay: toml::Table, keep_include:
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finalize_and_validate(
     merged: toml::Table,
     root_path: &Path,
     loaded_files: Vec<PathBuf>,
+    env_sources: BTreeMap<String, PathBuf>,
+    autostart_sources: Vec<PathBuf>,
     keybind_sources: Vec<PathBuf>,
     rule_sources: Vec<PathBuf>,
     mut errors: Vec<ConfigError>,
 ) -> Result<ValidatedConfig, Vec<ConfigError>> {
+    let autostart_explicit_exec: Vec<bool> = match merged.get("autostart") {
+        Some(toml::Value::Array(items)) => items
+            .iter()
+            .map(|item| item.as_table().is_some_and(|t| t.contains_key("exec")))
+            .collect(),
+        _ => Vec::new(),
+    };
+
     let mut config: Config = match toml::Value::Table(merged).try_into() {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -350,6 +406,25 @@ fn finalize_and_validate(
     };
 
     validate_scalar_sections(&mut config, root_path, &mut errors);
+    validate_env(&config.env, &env_sources, root_path, &mut errors);
+
+    let mut autostart = Vec::with_capacity(config.autostart.len());
+    for (idx, entry) in config.autostart.iter().enumerate() {
+        let source_file = autostart_sources
+            .get(idx)
+            .cloned()
+            .unwrap_or_else(|| root_path.to_path_buf());
+        let explicit_exec = autostart_explicit_exec.get(idx).copied().unwrap_or(false);
+
+        match validate_autostart(entry, explicit_exec) {
+            Ok(cmd) => autostart.push(cmd),
+            Err((field, message)) => errors.push(ConfigError::InvalidValue {
+                path: source_file,
+                field,
+                message,
+            }),
+        }
+    }
 
     let mut keybinds = Vec::with_capacity(config.keybind.len());
     let mut keybind_index: BTreeMap<(KeyCombo, TriggerPhase), usize> = BTreeMap::new();
@@ -473,6 +548,7 @@ fn finalize_and_validate(
 
     Ok(ValidatedConfig {
         config,
+        autostart,
         keybinds,
         keybind_index,
         window_rules,
@@ -480,6 +556,80 @@ fn finalize_and_validate(
         launcher_file,
         loaded_files,
     })
+}
+
+fn validate_env(
+    env_map: &BTreeMap<String, String>,
+    env_sources: &BTreeMap<String, PathBuf>,
+    root_path: &Path,
+    errors: &mut Vec<ConfigError>,
+) {
+    for (key, value) in env_map {
+        let source_file = env_sources
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| root_path.to_path_buf());
+
+        if key.trim().is_empty() {
+            errors.push(ConfigError::InvalidValue {
+                path: source_file,
+                field: "env",
+                message: "environment variable name must not be empty".to_string(),
+            });
+            continue;
+        }
+        if key.contains('=') || key.contains('\0') {
+            errors.push(ConfigError::InvalidValue {
+                path: source_file,
+                field: "env",
+                message: format!("environment variable name `{key}` must not contain `=` or NUL"),
+            });
+            continue;
+        }
+        if value.contains('\0') {
+            errors.push(ConfigError::InvalidValue {
+                path: source_file,
+                field: "env",
+                message: format!("environment variable `{key}` value must not contain NUL"),
+            });
+        }
+    }
+}
+
+fn validate_autostart(
+    entry: &AutostartConfig,
+    explicit_exec: bool,
+) -> Result<AutostartCommand, (&'static str, String)> {
+    let has_exec = !entry.exec.is_empty() || explicit_exec;
+
+    match (has_exec, entry.exec_shell.as_deref()) {
+        (true, Some(_)) => Err((
+            "autostart",
+            "autostart entry cannot specify both `exec` and `exec_shell`".to_string(),
+        )),
+        (false, None) => Err((
+            "autostart",
+            "autostart entry must specify exactly one of `exec` or `exec_shell`".to_string(),
+        )),
+        (true, None) => {
+            if entry.exec.is_empty() || entry.exec[0].trim().is_empty() {
+                return Err((
+                    "autostart.exec",
+                    "`exec` requires a non-empty argv with a non-blank program".to_string(),
+                ));
+            }
+            Ok(AutostartCommand::Exec(entry.exec.clone()))
+        }
+        (false, Some(cmd)) => {
+            if cmd.trim().is_empty() {
+                return Err((
+                    "autostart.exec_shell",
+                    "`exec_shell` command must not be empty".to_string(),
+                ));
+            }
+            Ok(AutostartCommand::ExecShell(cmd.to_string()))
+        }
+    }
 }
 
 fn validate_scalar_sections(config: &mut Config, root_path: &Path, errors: &mut Vec<ConfigError>) {
