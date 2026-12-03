@@ -4,23 +4,34 @@ use std::time::Duration;
 use anyhow::{anyhow, Result};
 use kanso_config::{InputConfig, ValidatedConfig};
 use kanso_core::{ConnectorSnapshot, OutputLayoutDecision, OutputPolicyEngine, ScaleRule};
+use smithay::backend::allocator::Fourcc;
+use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
+use smithay::backend::renderer::pixman::PixmanRenderer;
+use smithay::backend::renderer::ImportMemWl;
 use smithay::desktop::{Space, Window};
 use smithay::input::keyboard::LedState;
+use smithay::input::pointer::CursorImageStatus;
 use smithay::output::{Output, Subpixel};
 use smithay::reexports::calloop::signals::{Signal, Signals};
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::EventLoop;
+use smithay::reexports::pixman;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::Display;
-use smithay::utils::Transform;
+use smithay::utils::{IsAlive, Transform};
 use tracing::{info, warn};
 
 use super::BackendOps;
+use crate::compositor::render::load_fallback_cursor_buffer;
+use crate::compositor::screencopy::fulfill_screencopy_frames;
 use crate::compositor::state::{build_output_from_snapshot, KansoState, ManagedOutput};
 use crate::compositor::util::{convert_output_mode, convert_scale_rules};
 
 /// Virtual headless backend (`HEADLESS-1`, 1920x1080, atomic scale via `OutputPolicyEngine`).
-pub struct HeadlessBackend;
+pub struct HeadlessBackend {
+    pub renderer: PixmanRenderer,
+    pub cursor_buffer: MemoryRenderBuffer,
+}
 
 impl BackendOps for HeadlessBackend {
     const HAS_RELATIVE_MOTION: bool = true;
@@ -111,16 +122,30 @@ pub fn run(
         logical_height: 864,
     });
 
+    let renderer = PixmanRenderer::new()
+        .map_err(|err| anyhow!("failed initializing PixmanRenderer: {err}"))?;
+    let shm_formats: Vec<_> = renderer.shm_formats().collect();
+    let cursor_buffer = load_fallback_cursor_buffer(
+        &config.config.general.cursor_theme,
+        config.config.general.cursor_size,
+    );
+
     let mut state = KansoState::init(
         display,
         event_loop.handle(),
-        HeadlessBackend,
+        HeadlessBackend {
+            renderer,
+            cursor_buffer,
+        },
         config,
         config_path,
-        // Never touch systemd/dbus session helpers in --headless mode.
+        // Never touch systemd/dbus session helpers or xwayland in --headless mode.
+        false,
         false,
     )
     .map_err(|msg| anyhow!("{msg}"))?;
+
+    state.shm_state.update_formats(shm_formats);
 
     // Compute scale & logical placement BEFORE advertising `wl_output` global.
     let output = build_output_from_snapshot(
@@ -178,6 +203,7 @@ pub fn run(
             warn!(error = %err, "calloop dispatch error");
             break;
         }
+        process_headless_screencopy(&mut state);
         state.space.refresh();
         state.popups.cleanup();
         if let Err(err) = display_handle.flush_clients() {
@@ -188,4 +214,47 @@ pub fn run(
     state.shutdown_services();
     info!("headless backend exiting cleanly");
     Ok(())
+}
+
+fn process_headless_screencopy(state: &mut KansoState<HeadlessBackend>) {
+    if !state.screencopy_state.has_pending() {
+        return;
+    }
+    if let CursorImageStatus::Surface(ref surf) = state.cursor_status {
+        if !surf.alive() {
+            state.cursor_status = CursorImageStatus::default_named();
+        }
+    }
+
+    let locked = state.power.is_locked();
+    let pointer_loc = state.pointer.current_location();
+    let now: Duration = state.clock.now().into();
+
+    for output in state.screencopy_state.pending_outputs() {
+        let frames = state.screencopy_state.take_pending_for_output(&output);
+        if frames.is_empty() {
+            continue;
+        }
+        let output_active = state
+            .outputs
+            .iter()
+            .any(|mo| mo.output == output && mo.enabled && mo.dpms_on);
+        fulfill_screencopy_frames::<PixmanRenderer, pixman::Image<'static, 'static>>(
+            &mut state.backend.renderer,
+            Fourcc::Argb8888,
+            &output,
+            output_active,
+            locked,
+            &state.outputs,
+            &state.space,
+            &state.wm,
+            &state.windows,
+            pointer_loc,
+            &state.cursor_status,
+            Some(&state.backend.cursor_buffer),
+            state.dnd_icon.as_ref(),
+            now,
+            frames,
+        );
+    }
 }

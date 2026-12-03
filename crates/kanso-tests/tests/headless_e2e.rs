@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::env;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::io::AsFd;
 use std::os::unix::net::UnixStream;
@@ -21,8 +21,11 @@ use tempfile::TempDir;
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_output, wl_registry, wl_shm, wl_shm_pool, wl_surface,
 };
-use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, QueueHandle};
+use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, QueueHandle, WEnum};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+use wayland_protocols_wlr::screencopy::v1::client::{
+    zwlr_screencopy_frame_v1, zwlr_screencopy_manager_v1,
+};
 
 const REQUIRED_GLOBALS: &[&str] = &[
     "wl_compositor",
@@ -41,6 +44,7 @@ const REQUIRED_GLOBALS: &[&str] = &[
     "zwp_virtual_keyboard_manager_v1",
     "zwlr_foreign_toplevel_manager_v1",
     "zwlr_data_control_manager_v1",
+    "zwlr_screencopy_manager_v1",
 ];
 
 fn workspace_root() -> PathBuf {
@@ -702,6 +706,11 @@ fn headless_advertises_core_and_desktop_globals() -> Result<()> {
             state.globals
         );
     }
+    assert_eq!(
+        state.globals.get("zwlr_screencopy_manager_v1").copied(),
+        Some(3),
+        "expected zwlr_screencopy_manager_v1 v3"
+    );
 
     assert!(
         !state.outputs.is_empty(),
@@ -1083,6 +1092,316 @@ fn headless_xdg_toplevel_window_lifecycle_and_mru() -> Result<()> {
 
     drop(events);
     drop(ipc);
+    drop(event_queue);
+    drop(conn);
+
+    let status = compositor.quit_and_wait()?;
+    assert!(status.success(), "expected clean exit 0, got {status}");
+    Ok(())
+}
+
+#[derive(Default)]
+struct ScreencopyFrameProbe {
+    buffer_info: Option<(WEnum<wl_shm::Format>, u32, u32, u32)>,
+    buffer_done: bool,
+    flags: Option<WEnum<zwlr_screencopy_frame_v1::Flags>>,
+    damage: Option<(u32, u32, u32, u32)>,
+    ready: bool,
+    failed: bool,
+}
+
+struct ScreencopyClientState {
+    shm: Option<wl_shm::WlShm>,
+    output: Option<wl_output::WlOutput>,
+    manager: Option<zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1>,
+    frames: Vec<ScreencopyFrameProbe>,
+}
+
+impl ScreencopyClientState {
+    fn new() -> Self {
+        Self {
+            shm: None,
+            output: None,
+            manager: None,
+            frames: Vec::new(),
+        }
+    }
+}
+
+delegate_noop!(ScreencopyClientState: ignore wl_shm::WlShm);
+delegate_noop!(ScreencopyClientState: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(ScreencopyClientState: ignore wl_buffer::WlBuffer);
+delegate_noop!(ScreencopyClientState: ignore wl_output::WlOutput);
+delegate_noop!(ScreencopyClientState: ignore zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1);
+
+impl Dispatch<wl_registry::WlRegistry, ()> for ScreencopyClientState {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match interface.as_str() {
+                "wl_shm" => {
+                    state.shm = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "wl_output" if state.output.is_none() => {
+                    state.output = Some(registry.bind(name, version.min(4), qh, ()));
+                }
+                "zwlr_screencopy_manager_v1" => {
+                    state.manager = Some(registry.bind(name, version.min(3), qh, ()));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1, usize> for ScreencopyClientState {
+    fn event(
+        state: &mut Self,
+        _: &zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,
+        event: zwlr_screencopy_frame_v1::Event,
+        idx: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(probe) = state.frames.get_mut(*idx) else {
+            return;
+        };
+        match event {
+            zwlr_screencopy_frame_v1::Event::Buffer {
+                format,
+                width,
+                height,
+                stride,
+            } => {
+                probe.buffer_info = Some((format, width, height, stride));
+            }
+            zwlr_screencopy_frame_v1::Event::BufferDone => {
+                probe.buffer_done = true;
+            }
+            zwlr_screencopy_frame_v1::Event::Flags { flags } => {
+                probe.flags = Some(flags);
+            }
+            zwlr_screencopy_frame_v1::Event::Damage {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                probe.damage = Some((x, y, width, height));
+            }
+            zwlr_screencopy_frame_v1::Event::Ready { .. } => {
+                probe.ready = true;
+            }
+            zwlr_screencopy_frame_v1::Event::Failed => {
+                probe.failed = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn assert_argb8888_matches_clear_color(bytes: &[u8], width: usize, height: usize, stride: usize) {
+    assert_eq!(bytes.len(), height * stride);
+    assert!(
+        bytes.iter().any(|&b| b != 0),
+        "screencopy buffer should contain rendered non-zero pixels"
+    );
+
+    // `DEFAULT_CLEAR_COLOR` is RGBA (0.08, 0.09, 0.12, 1.0) -> ARGB8888 little-endian [B, G, R, A] = [31, 23, 20, 255].
+    let expected = [31u8, 23u8, 20u8, 255u8];
+    let sample_coords = [(0, 0), (width / 2, height / 2), (width - 1, height - 1)];
+    for (x, y) in sample_coords {
+        let offset = y * stride + x * 4;
+        let px = &bytes[offset..offset + 4];
+        for c in 0..4 {
+            let diff = px[c].abs_diff(expected[c]);
+            assert!(
+                diff <= 2,
+                "pixel ({x}, {y}) channel {c} expected ~{} got {} (pixel={px:?})",
+                expected[c],
+                px[c]
+            );
+        }
+    }
+}
+
+#[test]
+fn headless_screencopy_captures_frame() -> Result<()> {
+    let compositor = HeadlessCompositor::spawn(&minimal_headless_config(0))?;
+    let conn = compositor.connect_wayland()?;
+    let mut event_queue: EventQueue<ScreencopyClientState> = conn.new_event_queue();
+    let qh = event_queue.handle();
+
+    let mut state = ScreencopyClientState::new();
+    let _registry = conn.display().get_registry(&qh, ());
+    event_queue.roundtrip(&mut state)?;
+    event_queue.roundtrip(&mut state)?;
+
+    let shm = state.shm.as_ref().context("wl_shm global missing")?.clone();
+    let output = state
+        .output
+        .as_ref()
+        .context("wl_output global missing")?
+        .clone();
+    let manager = state
+        .manager
+        .as_ref()
+        .context("zwlr_screencopy_manager_v1 global missing")?
+        .clone();
+
+    // 1) Full-output capture (`HEADLESS-1` is 1920x1080).
+    let full_idx = state.frames.len();
+    state.frames.push(ScreencopyFrameProbe::default());
+    let full_frame = manager.capture_output(0, &output, &qh, full_idx);
+
+    for _ in 0..20 {
+        event_queue.roundtrip(&mut state)?;
+        if state.frames[full_idx].buffer_done || state.frames[full_idx].failed {
+            break;
+        }
+    }
+    assert!(
+        !state.frames[full_idx].failed,
+        "full capture unexpectedly failed before copy"
+    );
+    assert!(
+        state.frames[full_idx].buffer_done,
+        "full capture missing buffer_done event"
+    );
+    let (fmt, width, height, stride) = state.frames[full_idx]
+        .buffer_info
+        .context("full capture missing buffer event")?;
+    assert_eq!(fmt, WEnum::Value(wl_shm::Format::Argb8888));
+    assert_eq!((width, height, stride), (1920, 1080, 1920 * 4));
+
+    let total_bytes = (height as usize) * (stride as usize);
+    let mut full_file = tempfile::tempfile().context("create screencopy shm tempfile")?;
+    full_file.set_len(total_bytes as u64)?;
+    let full_pool = shm.create_pool(full_file.as_fd(), total_bytes as i32, &qh, ());
+    let full_buffer = full_pool.create_buffer(
+        0,
+        width as i32,
+        height as i32,
+        stride as i32,
+        wl_shm::Format::Argb8888,
+        &qh,
+        (),
+    );
+    full_frame.copy(&full_buffer);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        event_queue.roundtrip(&mut state)?;
+        if state.frames[full_idx].ready || state.frames[full_idx].failed {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        state.frames[full_idx].ready && !state.frames[full_idx].failed,
+        "full screencopy did not complete cleanly (ready={}, failed={})",
+        state.frames[full_idx].ready,
+        state.frames[full_idx].failed
+    );
+    assert!(
+        state.frames[full_idx].flags.is_some(),
+        "expected flags event before ready"
+    );
+
+    full_file.seek(SeekFrom::Start(0))?;
+    let mut full_pixels = Vec::with_capacity(total_bytes);
+    full_file.read_to_end(&mut full_pixels)?;
+    assert_argb8888_matches_clear_color(
+        &full_pixels,
+        width as usize,
+        height as usize,
+        stride as usize,
+    );
+
+    full_frame.destroy();
+    full_buffer.destroy();
+    full_pool.destroy();
+    drop(full_file);
+
+    // 2) Region capture with `copy_with_damage` (scale 1.25 -> 250x126 physical pixels).
+    let reg_idx = state.frames.len();
+    state.frames.push(ScreencopyFrameProbe::default());
+    let reg_frame = manager.capture_output_region(0, &output, 100, 50, 200, 100, &qh, reg_idx);
+
+    for _ in 0..20 {
+        event_queue.roundtrip(&mut state)?;
+        if state.frames[reg_idx].buffer_done || state.frames[reg_idx].failed {
+            break;
+        }
+    }
+    assert!(state.frames[reg_idx].buffer_done && !state.frames[reg_idx].failed);
+    let (rfmt, rw, rh, rstride) = state.frames[reg_idx]
+        .buffer_info
+        .context("region capture missing buffer event")?;
+    assert_eq!(rfmt, WEnum::Value(wl_shm::Format::Argb8888));
+    assert_eq!((rw, rh, rstride), (250, 126, 250 * 4));
+
+    let reg_bytes = (rh as usize) * (rstride as usize);
+    let mut reg_file = tempfile::tempfile().context("create region shm tempfile")?;
+    reg_file.set_len(reg_bytes as u64)?;
+    let reg_pool = shm.create_pool(reg_file.as_fd(), reg_bytes as i32, &qh, ());
+    let reg_buffer = reg_pool.create_buffer(
+        0,
+        rw as i32,
+        rh as i32,
+        rstride as i32,
+        wl_shm::Format::Argb8888,
+        &qh,
+        (),
+    );
+    reg_frame.copy_with_damage(&reg_buffer);
+
+    let reg_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < reg_deadline {
+        event_queue.roundtrip(&mut state)?;
+        if state.frames[reg_idx].ready || state.frames[reg_idx].failed {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        state.frames[reg_idx].ready && !state.frames[reg_idx].failed,
+        "region screencopy did not complete cleanly"
+    );
+    assert_eq!(state.frames[reg_idx].damage, Some((0, 0, rw, rh)));
+
+    reg_file.seek(SeekFrom::Start(0))?;
+    let mut reg_pixels = Vec::with_capacity(reg_bytes);
+    reg_file.read_to_end(&mut reg_pixels)?;
+    assert_argb8888_matches_clear_color(&reg_pixels, rw as usize, rh as usize, rstride as usize);
+
+    reg_frame.destroy();
+    reg_buffer.destroy();
+    reg_pool.destroy();
+    drop(reg_file);
+
+    // 3) Out-of-bounds region fails cleanly without crashing the compositor.
+    let oob_idx = state.frames.len();
+    state.frames.push(ScreencopyFrameProbe::default());
+    let oob_frame = manager.capture_output_region(0, &output, 50000, 50000, 100, 100, &qh, oob_idx);
+    event_queue.roundtrip(&mut state)?;
+    assert!(
+        state.frames[oob_idx].failed,
+        "expected out-of-bounds capture_output_region to emit failed"
+    );
+    oob_frame.destroy();
+
     drop(event_queue);
     drop(conn);
 

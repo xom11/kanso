@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use kanso_core::{OutputId, StackingManager, WindowId};
+use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::memory::{
     MemoryRenderBuffer, MemoryRenderBufferRenderElement,
 };
@@ -22,7 +23,7 @@ use smithay::desktop::{layer_map_for_output, Space, Window};
 use smithay::input::pointer::{CursorImageAttributes, CursorImageStatus};
 use smithay::output::Output;
 use smithay::render_elements;
-use smithay::utils::{IsAlive, Logical, Physical, Point, Rectangle, Scale};
+use smithay::utils::{IsAlive, Logical, Physical, Point, Rectangle, Scale, Transform};
 use smithay::wayland::compositor::with_states;
 use smithay::wayland::fractional_scale::with_fractional_scale;
 use smithay::wayland::shell::wlr_layer::Layer as WlrLayer;
@@ -32,6 +33,52 @@ use super::util::lock_or_recover;
 
 pub const DEFAULT_CLEAR_COLOR: Color32F = Color32F::new(0.08, 0.09, 0.12, 1.0);
 pub const LOCK_CLEAR_COLOR: Color32F = Color32F::new(0.0, 0.0, 0.0, 1.0);
+
+/// Load the configured XCursor theme's default arrow cursor, falling back to a 16x16 RGBA arrow.
+pub fn load_fallback_cursor_buffer(theme_name: &str, size: u32) -> MemoryRenderBuffer {
+    let theme = xcursor::CursorTheme::load(theme_name);
+    if let Some(icon_path) = theme.load_icon("default") {
+        if let Ok(bytes) = std::fs::read(icon_path) {
+            if let Some(images) = xcursor::parser::parse_xcursor(&bytes) {
+                if let Some(best) = images
+                    .iter()
+                    .min_by_key(|img| (size as i32 - img.size as i32).abs())
+                {
+                    return MemoryRenderBuffer::from_slice(
+                        &best.pixels_rgba,
+                        Fourcc::Argb8888,
+                        (best.width as i32, best.height as i32),
+                        1,
+                        Transform::Normal,
+                        None,
+                    );
+                }
+            }
+        }
+    }
+
+    // Fallback 16x16 white/black arrow RGBA cursor when no XCursor theme is installed.
+    let mut pixels = vec![0u8; 16 * 16 * 4];
+    for y in 0..14usize {
+        for x in 0..=y.min(10) {
+            let idx = (y * 16 + x) * 4;
+            let border = x == 0 || x == y.min(10) || y == 13;
+            if border {
+                pixels[idx..idx + 4].copy_from_slice(&[0x10, 0x10, 0x10, 0xff]);
+            } else {
+                pixels[idx..idx + 4].copy_from_slice(&[0xff, 0xff, 0xff, 0xff]);
+            }
+        }
+    }
+    MemoryRenderBuffer::from_slice(
+        &pixels,
+        Fourcc::Argb8888,
+        (16, 16),
+        1,
+        Transform::Normal,
+        None,
+    )
+}
 
 render_elements! {
     pub KansoRenderElements<R> where R: ImportAll + ImportMem;

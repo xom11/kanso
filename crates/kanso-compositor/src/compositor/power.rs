@@ -226,6 +226,8 @@ impl<B: BackendOps + 'static> KansoState<B> {
                     self.backend.set_dpms(&mut self.outputs, enabled);
                     if enabled {
                         self.backend.request_redraw();
+                    } else {
+                        self.fail_inactive_screencopy_frames();
                     }
                     self.broadcast_outputs_changed();
                 }

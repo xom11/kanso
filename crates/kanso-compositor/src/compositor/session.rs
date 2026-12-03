@@ -4,7 +4,7 @@ use sd_notify::NotifyState;
 use tracing::{debug, warn};
 
 /// Manages systemd user environment export and `kanso-session.target` lifetime
-/// for real interactive sessions (`drm` and `winit`). Never used in `--headless`.
+/// for standalone `drm` sessions. Never used in nested `--winit` or `--headless`.
 #[derive(Debug)]
 pub struct SessionGuard {
     active: bool,

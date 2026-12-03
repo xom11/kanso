@@ -5,9 +5,11 @@ use anyhow::{anyhow, Result};
 use kanso_config::{InputConfig, ValidatedConfig};
 use kanso_core::{ConnectorSnapshot, OutputLayoutDecision, OutputPolicyEngine};
 use smithay::backend::allocator::dmabuf::Dmabuf;
+use smithay::backend::allocator::Fourcc;
 use smithay::backend::egl::EGLDevice;
 use smithay::backend::renderer::damage::{Error as OutputDamageTrackerError, OutputDamageTracker};
-use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
+use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
 use smithay::backend::renderer::{ImportDma, ImportEgl, ImportMemWl};
 use smithay::backend::winit::{self, WinitEvent, WinitGraphicsBackend};
 use smithay::backend::SwapBuffersError;
@@ -29,9 +31,10 @@ use tracing::{error, info, warn};
 
 use super::BackendOps;
 use crate::compositor::render::{
-    collect_output_elements, collect_pointer_and_dnd_elements, post_repaint_output,
-    LOCK_CLEAR_COLOR,
+    collect_output_elements, collect_pointer_and_dnd_elements, load_fallback_cursor_buffer,
+    post_repaint_output, LOCK_CLEAR_COLOR,
 };
+use crate::compositor::screencopy::fulfill_screencopy_frames;
 use crate::compositor::state::{build_output_from_snapshot, KansoState, ManagedOutput};
 use crate::compositor::util::{convert_output_mode, convert_scale_rules};
 
@@ -39,6 +42,7 @@ pub struct WinitBackend {
     backend: WinitGraphicsBackend<GlesRenderer>,
     damage_tracker: OutputDamageTracker,
     dmabuf_state: (DmabufState, DmabufGlobal, Option<DmabufFeedback>),
+    cursor_buffer: MemoryRenderBuffer,
     full_redraw: u8,
     needs_redraw: bool,
 }
@@ -212,10 +216,15 @@ pub fn run(
 
     let shm_formats = winit_backend.renderer().shm_formats().collect::<Vec<_>>();
     let damage_tracker = OutputDamageTracker::from_output(&output);
+    let cursor_buffer = load_fallback_cursor_buffer(
+        &config.config.general.cursor_theme,
+        config.config.general.cursor_size,
+    );
     let backend_data = WinitBackend {
         backend: winit_backend,
         damage_tracker,
         dmabuf_state,
+        cursor_buffer,
         full_redraw: 2,
         needs_redraw: true,
     };
@@ -226,6 +235,8 @@ pub fn run(
         backend_data,
         config,
         config_path,
+        // Nested --winit must never touch systemd --user environment or kanso-session.target.
+        false,
         true,
     )
     .map_err(|msg| anyhow!("{msg}"))?;
@@ -303,6 +314,9 @@ pub fn run(
         if let Err(err) = event_loop.dispatch(Some(Duration::from_millis(16)), &mut state) {
             warn!(error = %err, "calloop dispatch error");
             break;
+        }
+        if state.screencopy_state.has_pending() {
+            process_winit_screencopy(&mut state);
         }
         state.space.refresh();
         state.popups.cleanup();
@@ -414,5 +428,62 @@ fn render_winit_frame(state: &mut KansoState<WinitBackend>) {
         Err(err) => {
             warn!(error = %err, "winit render skipped");
         }
+    }
+
+    if state.running && state.screencopy_state.has_pending() {
+        process_winit_screencopy(state);
+    }
+}
+
+fn process_winit_screencopy(state: &mut KansoState<WinitBackend>) {
+    if !state.screencopy_state.has_pending() {
+        return;
+    }
+    if let CursorImageStatus::Surface(ref surf) = state.cursor_status {
+        if !surf.alive() {
+            state.cursor_status = CursorImageStatus::default_named();
+        }
+    }
+
+    let locked = state.power.is_locked();
+    let pointer_loc = state.pointer.current_location();
+    let now: Duration = state.clock.now().into();
+
+    for output in state.screencopy_state.pending_outputs() {
+        let frames = state.screencopy_state.take_pending_for_output(&output);
+        if frames.is_empty() {
+            continue;
+        }
+        let output_active = state
+            .outputs
+            .iter()
+            .any(|mo| mo.output == output && mo.enabled && mo.dpms_on);
+
+        let outputs = &state.outputs;
+        let space = &state.space;
+        let wm = &state.wm;
+        let windows = &state.windows;
+        let cursor_status = &state.cursor_status;
+        let dnd_icon = state.dnd_icon.as_ref();
+        let cursor_buffer = &state.backend.cursor_buffer;
+        let renderer = state.backend.backend.renderer();
+
+        fulfill_screencopy_frames::<GlesRenderer, GlesTexture>(
+            renderer,
+            Fourcc::Abgr8888,
+            &output,
+            output_active,
+            locked,
+            outputs,
+            space,
+            wm,
+            windows,
+            pointer_loc,
+            cursor_status,
+            Some(cursor_buffer),
+            dnd_icon,
+            now,
+            frames,
+        );
     }
 }
