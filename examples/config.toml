@@ -1,0 +1,6 @@
+# Example Cairn configuration (skeleton)
+[general]
+decoration = "client"
+gap = 0
+workspaces = 4
+animations = false

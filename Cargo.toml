@@ -1,0 +1,82 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/cairn-core",
+    "crates/cairn-config",
+    "crates/cairn-ipc",
+    "crates/cairn-compositor",
+    "crates/cairn-tests",
+]
+# Platform-agnostic crates run natively on macOS and Linux alike;
+# Linux-only compositor/test crates are enabled automatically on Linux or with --workspace.
+default-members = [
+    "crates/cairn-core",
+    "crates/cairn-config",
+    "crates/cairn-ipc",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/xom11/cairn"
+homepage = "https://github.com/xom11/cairn"
+description = "Modern stacking Wayland compositor in Rust (Smithay) — true MRU, atomic output/DPMS policy, TOML hot-reload, JSON IPC, and xwayland-satellite"
+rust-version = "1.88"
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("linux"))'] }
+
+[workspace.lints.clippy]
+new_without_default = "allow"
+collapsible_match = "allow"
+needless_bool = "allow"
+too_many_arguments = "allow"
+
+[workspace.dependencies]
+anyhow = "1"
+bitflags = "2"
+calloop = { version = "0.14.5", features = ["executor", "signals"] }
+calloop-wayland-source = "0.4.1"
+clap = { version = "4", features = ["derive", "string"] }
+clap_complete = "4"
+directories = "6"
+glob = "0.3"
+input = { version = "0.10.0", features = ["libinput_1_21"] }
+libdisplay-info = "0.3"
+nix = { version = "0.30", features = ["fs", "process", "signal", "user"] }
+notify = "6"
+proptest = "1"
+regex = "1"
+sd-notify = "0.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+wayland-backend = "0.3"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["unstable", "staging", "server"] }
+wayland-protocols-misc = { version = "0.3", features = ["server"] }
+wayland-protocols-wlr = { version = "0.3", features = ["server"] }
+wayland-server = "0.31"
+xcursor = "0.3"
+xkbcommon = { version = "0.9", features = ["wayland"] }
+
+[workspace.dependencies.smithay]
+git = "https://github.com/Smithay/smithay.git"
+rev = "54cf9c10fe214066f2e69f43784aafde0d921682"
+default-features = false
+
+[workspace.dependencies.smithay-drm-extras]
+git = "https://github.com/Smithay/smithay.git"
+rev = "54cf9c10fe214066f2e69f43784aafde0d921682"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+# Keep memory usage bounded on 7-8 GiB RAM Linux builders while preserving solid optimization.
+codegen-units = 16
+strip = true
