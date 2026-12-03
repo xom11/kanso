@@ -4,16 +4,16 @@
   pkgs,
   ...
 }: let
-  cfg = config.programs.cairn;
+  cfg = config.programs.kanso;
 in {
-  options.programs.cairn = {
-    enable = lib.mkEnableOption "Cairn, a modern stacking Wayland compositor";
+  options.programs.kanso = {
+    enable = lib.mkEnableOption "Kanso, a modern stacking Wayland compositor";
 
     package = lib.mkOption {
       type = lib.types.package;
-      default = self.packages.${pkgs.stdenv.hostPlatform.system}.cairn;
-      defaultText = lib.literalExpression "inputs.cairn.packages.\${pkgs.stdenv.hostPlatform.system}.cairn";
-      description = "The Cairn compositor package to install.";
+      default = self.packages.${pkgs.stdenv.hostPlatform.system}.kanso;
+      defaultText = lib.literalExpression "inputs.kanso.packages.\${pkgs.stdenv.hostPlatform.system}.kanso";
+      description = "The Kanso compositor package to install.";
     };
 
     enableXwaylandSatellite = lib.mkOption {
@@ -26,7 +26,7 @@ in {
       type = lib.types.bool;
       default = lib.elem "nvidia" (config.services.xserver.videoDrivers or []);
       defaultText = lib.literalExpression ''lib.elem "nvidia" (config.services.xserver.videoDrivers or [ ])'';
-      description = "Whether to install /etc/nvidia/nvidia-application-profiles-rc.d/50-cairn.json setting GLVidHeapReuseRatio = 0 to prevent VRAM bloat on NVIDIA GPUs.";
+      description = "Whether to install /etc/nvidia/nvidia-application-profiles-rc.d/50-kanso.json setting GLVidHeapReuseRatio = 0 to prevent VRAM bloat on NVIDIA GPUs.";
     };
   };
 
@@ -37,7 +37,7 @@ in {
       ]
       ++ lib.optional cfg.enableXwaylandSatellite pkgs.xwayland-satellite;
 
-    # Register Cairn with display managers (GDM/SDDM/ReGreet).
+    # Register Kanso with display managers (GDM/SDDM/ReGreet).
     # INVARIANT: NEVER set `services.displayManager.defaultSession` so host session choice is preserved.
     services.displayManager.sessionPackages = [cfg.package];
 
@@ -54,14 +54,14 @@ in {
         xdg-desktop-portal-gtk
         xdg-desktop-portal-wlr
       ];
-      config.cairn = {
+      config.kanso = {
         default = ["gtk"];
         "org.freedesktop.impl.portal.ScreenCast" = ["wlr"];
         "org.freedesktop.impl.portal.Screenshot" = ["wlr"];
       };
     };
 
-    environment.etc."nvidia/nvidia-application-profiles-rc.d/50-cairn.json" =
+    environment.etc."nvidia/nvidia-application-profiles-rc.d/50-kanso.json" =
       lib.mkIf cfg.enableNvidiaProfile
       {
         text = builtins.toJSON {
@@ -69,14 +69,14 @@ in {
             {
               pattern = {
                 feature = "procname";
-                matches = "cairn";
+                matches = "kanso";
               };
               profile = "Limit Free Buffer Pool";
             }
             {
               pattern = {
                 feature = "procname";
-                matches = ".cairn-wrapped";
+                matches = ".kanso-wrapped";
               };
               profile = "Limit Free Buffer Pool";
             }
@@ -95,8 +95,8 @@ in {
         };
       };
 
-    systemd.user.targets.cairn-session = {
-      description = "Cairn Wayland compositor session";
+    systemd.user.targets.kanso-session = {
+      description = "Kanso Wayland compositor session";
       documentation = ["man:systemd.special(7)"];
       bindsTo = ["graphical-session.target"];
       wants = ["graphical-session-pre.target"];

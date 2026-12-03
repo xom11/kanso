@@ -1,26 +1,26 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/cairn-core",
-    "crates/cairn-config",
-    "crates/cairn-ipc",
-    "crates/cairn-compositor",
-    "crates/cairn-tests",
+    "crates/kanso-core",
+    "crates/kanso-config",
+    "crates/kanso-ipc",
+    "crates/kanso-compositor",
+    "crates/kanso-tests",
 ]
 # Platform-agnostic crates run natively on macOS and Linux alike;
 # Linux-only compositor/test crates are enabled automatically on Linux or with --workspace.
 default-members = [
-    "crates/cairn-core",
-    "crates/cairn-config",
-    "crates/cairn-ipc",
+    "crates/kanso-core",
+    "crates/kanso-config",
+    "crates/kanso-ipc",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/xom11/cairn"
-homepage = "https://github.com/xom11/cairn"
+repository = "https://github.com/xom11/kanso"
+homepage = "https://github.com/xom11/kanso"
 description = "Modern stacking Wayland compositor in Rust (Smithay) — true MRU, atomic output/DPMS policy, TOML hot-reload, JSON IPC, and xwayland-satellite"
 rust-version = "1.88"
 

@@ -19,6 +19,9 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      - name: Check repository privacy guard
+        run: ./.github/scripts/check-privacy.sh
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -48,9 +51,9 @@ jobs:
       - name: Evaluate Linux package derivations
         run: |
           set -euo pipefail
-          nix eval --raw .#packages.x86_64-linux.cairn.drvPath
+          nix eval --raw .#packages.x86_64-linux.kanso.drvPath
           echo ""
-          nix eval --raw .#packages.aarch64-linux.cairn.drvPath
+          nix eval --raw .#packages.aarch64-linux.kanso.drvPath
           echo ""
 
       - name: Evaluate NixOS module (default & NVIDIA)
@@ -73,7 +76,7 @@ jobs:
                       fsType = "ext4";
                     };
                     system.stateVersion = "25.05";
-                    programs.cairn.enable = true;
+                    programs.kanso.enable = true;
                     services.xserver.videoDrivers = lib.mkIf nvidia [ "nvidia" ];
                     hardware.nvidia.open = lib.mkIf nvidia false;
                   })
@@ -81,24 +84,24 @@ jobs:
               }).config;
               base = evalCfg false;
               nv = evalCfg true;
-              nvidiaProfile = builtins.fromJSON nv.environment.etc."nvidia/nvidia-application-profiles-rc.d/50-cairn.json".text;
+              nvidiaProfile = builtins.fromJSON nv.environment.etc."nvidia/nvidia-application-profiles-rc.d/50-kanso.json".text;
             in
             assert (builtins.filter (a: !a.assertion) base.assertions) == [];
             assert (builtins.filter (a: !a.assertion) nv.assertions) == [];
             assert base.services.displayManager.defaultSession == null;
             assert nv.services.displayManager.defaultSession == null;
-            assert lib.any (p: (p.pname or "") == "cairn") base.services.displayManager.sessionPackages;
+            assert lib.any (p: (p.pname or "") == "kanso") base.services.displayManager.sessionPackages;
             assert base.xdg.portal.enable == true;
-            assert base.xdg.portal.config.cairn.default == "gtk";
-            assert base.xdg.portal.config.cairn."org.freedesktop.impl.portal.ScreenCast" == "wlr";
-            assert base.xdg.portal.config.cairn."org.freedesktop.impl.portal.Screenshot" == "wlr";
-            assert !(base.environment.etc ? "nvidia/nvidia-application-profiles-rc.d/50-cairn.json");
+            assert base.xdg.portal.config.kanso.default == "gtk";
+            assert base.xdg.portal.config.kanso."org.freedesktop.impl.portal.ScreenCast" == "wlr";
+            assert base.xdg.portal.config.kanso."org.freedesktop.impl.portal.Screenshot" == "wlr";
+            assert !(base.environment.etc ? "nvidia/nvidia-application-profiles-rc.d/50-kanso.json");
             assert (builtins.head nvidiaProfile.profiles).settings == [ { key = "GLVidHeapReuseRatio"; value = 0; } ];
             {
               defaultSession = base.services.displayManager.defaultSession;
-              portal = base.xdg.portal.config.cairn;
-              cairnSessionBindsTo = base.systemd.user.targets.cairn-session.bindsTo;
-              nvidiaProfileInstalled = nv.environment.etc ? "nvidia/nvidia-application-profiles-rc.d/50-cairn.json";
+              portal = base.xdg.portal.config.kanso;
+              kansoSessionBindsTo = base.systemd.user.targets.kanso-session.bindsTo;
+              nvidiaProfileInstalled = nv.environment.etc ? "nvidia/nvidia-application-profiles-rc.d/50-kanso.json";
             }
           '
 
@@ -124,7 +127,7 @@ jobs:
         if: env.CACHIX_AUTH_TOKEN != ''
         uses: cachix/cachix-action@v16
         with:
-          name: ${{ vars.CACHIX_CACHE_NAME || 'cairn' }}
+          name: ${{ vars.CACHIX_CACHE_NAME || 'kanso' }}
           authToken: ${{ env.CACHIX_AUTH_TOKEN }}
 
       - name: Workspace clippy inside Nix devShell
@@ -133,12 +136,12 @@ jobs:
       - name: Workspace tests inside Nix devShell
         run: nix develop --command cargo test --workspace
 
-      - name: Build Cairn package via Nix
-        run: nix build .#cairn --print-build-logs
+      - name: Build Kanso package via Nix
+        run: nix build .#kanso --print-build-logs
 
       - name: Verify installed session and portal files
         run: |
           set -euo pipefail
-          test -x result/bin/cairn
-          test -f result/share/wayland-sessions/cairn.desktop
-          test -f result/share/xdg-desktop-portal/cairn-portals.conf
+          test -x result/bin/kanso
+          test -f result/share/wayland-sessions/kanso.desktop
+          test -f result/share/xdg-desktop-portal/kanso-portals.conf

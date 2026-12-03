@@ -1,0 +1,24 @@
+[package]
+name = "kanso-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+kanso-config = { path = "../kanso-config" }
+kanso-core = { path = "../kanso-core" }
+kanso-ipc = { path = "../kanso-ipc" }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+anyhow.workspace = true
+calloop.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+wayland-client.workspace = true
+wayland-protocols.workspace = true
+wayland-protocols-wlr.workspace = true

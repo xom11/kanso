@@ -1,9 +1,9 @@
-# Cairn Example Configuration
+# Kanso Example Configuration
 #
-# Cairn treats all configuration files as strictly read-only and validates
+# Kanso treats all configuration files as strictly read-only and validates
 # every section with `deny_unknown_fields` (no silent fallback to defaults).
 # Validate changes before reloading with:
-#   cairn validate --config ~/.config/cairn/config.toml
+#   kanso validate --config ~/.config/kanso/config.toml
 
 # Recursive includes (relative to this file's directory or `~/` expanded).
 # Glob patterns match in sorted order and produce no error when empty;
@@ -11,7 +11,7 @@
 include = [
     "conf.d/*.toml",
     # "local.toml",
-    # "~/dotfiles/cairn-host.toml",
+    # "~/dotfiles/kanso-host.toml",
 ]
 
 [general]
@@ -53,8 +53,8 @@ scale_rules = [
 ]
 
 # Optional executable hook invoked prior to display wake and persisted state file.
-# before_wake_hook = "~/.local/bin/cairn-before-wake"
-# state_file = "~/.local/state/cairn/outputs.json"
+# before_wake_hook = "~/.local/bin/kanso-before-wake"
+# state_file = "~/.local/state/kanso/outputs.json"
 # Optional alternative location to `[launcher].file`:
 # launcher_file = "launch-app.toml"
 

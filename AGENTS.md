@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Guidance for coding agents (Claude Code, Codex, Antigravity) working in `xom11/cairn`.
+Guidance for coding agents (Claude Code, Codex, Antigravity) working in `xom11/kanso`.
 Read [`ARCHITECTURE.md`](ARCHITECTURE.md) before modifying crate boundaries.
 
 ## Core Invariants (Non-Negotiable)
@@ -9,7 +9,7 @@ Read [`ARCHITECTURE.md`](ARCHITECTURE.md) before modifying crate boundaries.
    A malformed or misbehaving Wayland client (e.g., unusual `ContentHint` in `text-input-v3` or sudden surface destruction) must NEVER panic the compositor. Log a warning and ignore/close the offending resource cleanly.
 2. **Never silently ignore invalid configuration:**
    - Every config struct uses `#[serde(deny_unknown_fields)]`.
-   - `cairn validate` MUST return non-zero on unknown fields, invalid keysyms/modifiers, cyclic includes, or bad regexes.
+   - `kanso validate` MUST return non-zero on unknown fields, invalid keysyms/modifiers, cyclic includes, or bad regexes.
    - Hot-reload MUST be atomic: if the new config fails validation, keep the running config intact and emit an error.
    - Compositor MUST treat config files as strictly read-only (never write/rewrite files behind symlinks).
 3. **Smithay Pin & Virtual Keyboard / IME Rules:**
@@ -24,19 +24,19 @@ Read [`ARCHITECTURE.md`](ARCHITECTURE.md) before modifying crate boundaries.
    - Keep `dpms` off/on strictly separate from output disable so turning screens off preserves window positions and works safely with `ext_session_lock_v1` (`hyprlock`).
 5. **NixOS Module Guardrails (`nix/nixos-module.nix`):**
    - NEVER set `services.displayManager.defaultSession` (avoids hijacking display manager session selection).
-   - Explicitly declare `xdg.portal.config.cairn` (`gtk` default + `wlr` for ScreenCast/Screenshot) so portals do not conflict silently.
-   - Conditionally install NVIDIA application profile `/etc/nvidia/nvidia-application-profiles-rc.d/50-cairn.json` setting `"GLVidHeapReuseRatio": 0` when NVIDIA is enabled to prevent VRAM bloat.
+   - Explicitly declare `xdg.portal.config.kanso` (`gtk` default + `wlr` for ScreenCast/Screenshot) so portals do not conflict silently.
+   - Conditionally install NVIDIA application profile `/etc/nvidia/nvidia-application-profiles-rc.d/50-kanso.json` setting `"GLVidHeapReuseRatio": 0` when NVIDIA is enabled to prevent VRAM bloat.
 
 ## Development & Worktree Discipline
 
 - Work in isolated git worktrees (`.worktrees/<branch>` or Orca-managed worktrees), never commit unfinished cross-cutting edits directly onto `main`.
-- Pure crates (`cairn-core`, `cairn-config`, `cairn-ipc`) MUST pass on both macOS and Linux:
+- Pure crates (`kanso-core`, `kanso-config`, `kanso-ipc`) MUST pass on both macOS and Linux:
   ```sh
   cargo fmt --check
   cargo clippy -- -D warnings
   cargo test
   ```
-- Linux crates (`cairn-compositor`, `cairn-tests`) require Linux + `nix develop`:
+- Linux crates (`kanso-compositor`, `kanso-tests`) require Linux + `nix develop`:
   ```sh
   cargo clippy --workspace -- -D warnings
   cargo test --workspace

@@ -18,7 +18,7 @@
         pkgs = nixpkgs.legacyPackages.${system};
         inherit (pkgs) lib;
         isLinux = pkgs.stdenv.hostPlatform.isLinux;
-        cairn = pkgs.callPackage ./nix/package.nix {inherit gitRev;};
+        kanso = pkgs.callPackage ./nix/package.nix {inherit gitRev;};
       in
         {
           formatter = pkgs.alejandra;
@@ -81,25 +81,25 @@
         }
         // lib.optionalAttrs isLinux {
           packages = rec {
-            inherit cairn;
-            default = cairn;
+            inherit kanso;
+            default = kanso;
           };
 
           apps.default = {
             type = "app";
-            program = lib.getExe cairn;
-            meta = {inherit (cairn.meta) description;};
+            program = lib.getExe kanso;
+            meta = {inherit (kanso.meta) description;};
           };
         }
     )
     // {
       overlays.default = final: _prev: {
-        cairn = final.callPackage ./nix/package.nix {inherit gitRev;};
+        kanso = final.callPackage ./nix/package.nix {inherit gitRev;};
       };
 
       nixosModules = rec {
         default = import ./nix/nixos-module.nix {inherit self;};
-        cairn = default;
+        kanso = default;
       };
     };
 }

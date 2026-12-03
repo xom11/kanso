@@ -24,7 +24,7 @@
   cargoToml = builtins.fromTOML (builtins.readFile ../Cargo.toml);
 in
   rustPlatform.buildRustPackage {
-    pname = "cairn";
+    pname = "kanso";
     version = cargoToml.workspace.package.version;
 
     src = lib.cleanSourceWith {
@@ -52,12 +52,12 @@ in
 
     cargoBuildFlags = [
       "-p"
-      "cairn-compositor"
+      "kanso-compositor"
       "--bin"
-      "cairn"
+      "kanso"
     ];
 
-    # Linux compositor and integration tests run explicitly in CI via `cairn-tests`.
+    # Linux compositor and integration tests run explicitly in CI via `kanso-tests`.
     doCheck = false;
 
     nativeBuildInputs = [
@@ -96,28 +96,28 @@ in
         );
       }
       // lib.optionalAttrs (gitRev != null) {
-        CAIRN_GIT_REV = gitRev;
+        KANSO_GIT_REV = gitRev;
       };
 
     postInstall =
       lib.optionalString (withXwaylandSatellite && xwayland-satellite != null) ''
-        wrapProgram "$out/bin/cairn" \
+        wrapProgram "$out/bin/kanso" \
           --suffix PATH : "${lib.makeBinPath [xwayland-satellite]}"
       ''
       + ''
         mkdir -p "$out/share/wayland-sessions" "$out/share/xdg-desktop-portal"
 
-        cat <<'EOF' > "$out/share/wayland-sessions/cairn.desktop"
+        cat <<'EOF' > "$out/share/wayland-sessions/kanso.desktop"
         [Desktop Entry]
-        Name=Cairn
+        Name=Kanso
         Comment=Modern stacking Wayland compositor
-        Exec=cairn
-        TryExec=cairn
+        Exec=kanso
+        TryExec=kanso
         Type=Application
-        DesktopNames=cairn
+        DesktopNames=kanso
         EOF
 
-        cat <<'EOF' > "$out/share/xdg-desktop-portal/cairn-portals.conf"
+        cat <<'EOF' > "$out/share/xdg-desktop-portal/kanso-portals.conf"
         [preferred]
         default=gtk
         org.freedesktop.impl.portal.ScreenCast=wlr
@@ -125,13 +125,13 @@ in
         EOF
       '';
 
-    passthru.providedSessions = ["cairn"];
+    passthru.providedSessions = ["kanso"];
 
     meta = {
       description = cargoToml.workspace.package.description;
       homepage = cargoToml.workspace.package.homepage;
       license = lib.licenses.gpl3Plus;
-      mainProgram = "cairn";
+      mainProgram = "kanso";
       platforms = lib.platforms.linux;
     };
   }
