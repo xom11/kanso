@@ -1308,3 +1308,195 @@ fn launcher_validation_rejects_bad_timeout_blank_cmds_and_invalid_entries() {
             if path == &canonical_root && chord == "Invalid+Key"
     )));
 }
+
+#[test]
+fn compact_keybinds_table_exec_shorthand_includes_and_precedence() {
+    let dir = TempDir::new().unwrap();
+    let inc_file = write_file(
+        dir.path(),
+        "conf.d/base.toml",
+        r#"
+[keybinds]
+"W-Return" = ["foot"]
+"W-Left" = { snap = { edge = "left" } }
+"super+right" = "close"
+"W-S-1" = { send_to_workspace = { workspace = 1, follow = true } }
+"W-l" = "lock"
+"#,
+    );
+    let root = write_file(
+        dir.path(),
+        "config.toml",
+        r#"
+include = ["conf.d/*.toml"]
+
+[launcher.apps]
+"C-W-A-t" = "kitty"
+
+[keybinds]
+"W-Return" = ["kitty", "--single-instance"]
+"W-Left" = { exec = ["rofi", "-show", "drun"] }
+"W-Right" = { snap = { edge = "right" } }
+"W-c" = "toggle_caffeine"
+"W-S-l" = { lock = { skip_fade = true } }
+"W-1" = { go_to_workspace = 1 }
+"C-W-A-t" = "close"
+"W-q" = ["alacritty"]
+
+[[keybind]]
+key = "W-q"
+action = "close"
+
+[[keybind]]
+key = "W-Return"
+on = "release"
+action = "mru_ping_pong"
+"#,
+    );
+
+    let validated = load_and_validate(&root).unwrap();
+    assert!(validated
+        .watched_files()
+        .contains(&fs::canonicalize(&inc_file).unwrap()));
+
+    // Exec array shorthand in `[keybinds]` overrides include.
+    assert_eq!(
+        validated
+            .lookup_keybind(&KeyCombo::parse("W-Return").unwrap(), TriggerPhase::Press)
+            .unwrap()
+            .action,
+        ActionConfig::Exec(vec!["kitty".to_string(), "--single-instance".to_string()])
+    );
+    // `[[keybind]]` with `on = "release"` coexists cleanly with `[keybinds]` press entry.
+    assert_eq!(
+        validated
+            .lookup_keybind(&KeyCombo::parse("W-Return").unwrap(), TriggerPhase::Release)
+            .unwrap()
+            .action,
+        ActionConfig::MruPingPong
+    );
+    // Table action in include overridden wholesale by another table action in root (no stale `snap` key).
+    assert_eq!(
+        validated
+            .lookup_keybind(&KeyCombo::parse("W-Left").unwrap(), TriggerPhase::Press)
+            .unwrap()
+            .action,
+        ActionConfig::Exec(vec![
+            "rofi".to_string(),
+            "-show".to_string(),
+            "drun".to_string(),
+        ])
+    );
+    // Alternate key spelling in root (`W-Right`) overrides included `"super+right"`.
+    assert_eq!(
+        validated
+            .lookup_keybind(&KeyCombo::parse("W-Right").unwrap(), TriggerPhase::Press)
+            .unwrap()
+            .action,
+        ActionConfig::Snap {
+            edge: EdgeConfig::Right,
+        }
+    );
+    assert_eq!(
+        validated
+            .lookup_keybind(&KeyCombo::parse("W-c").unwrap(), TriggerPhase::Press)
+            .unwrap()
+            .action,
+        ActionConfig::ToggleCaffeine
+    );
+    assert_eq!(
+        validated
+            .lookup_keybind(&KeyCombo::parse("W-l").unwrap(), TriggerPhase::Press)
+            .unwrap()
+            .action,
+        ActionConfig::Lock { skip_fade: false }
+    );
+    assert_eq!(
+        validated
+            .lookup_keybind(&KeyCombo::parse("W-S-l").unwrap(), TriggerPhase::Press)
+            .unwrap()
+            .action,
+        ActionConfig::Lock { skip_fade: true }
+    );
+    assert_eq!(
+        validated
+            .lookup_keybind(&KeyCombo::parse("W-1").unwrap(), TriggerPhase::Press)
+            .unwrap()
+            .action,
+        ActionConfig::GoToWorkspace(1)
+    );
+    assert_eq!(
+        validated
+            .lookup_keybind(&KeyCombo::parse("W-S-1").unwrap(), TriggerPhase::Press)
+            .unwrap()
+            .action,
+        ActionConfig::SendToWorkspace {
+            workspace: 1,
+            follow: true,
+        }
+    );
+    // `[keybinds]` overrides `[launcher.apps]`.
+    assert_eq!(
+        validated
+            .lookup_keybind(&KeyCombo::parse("C-W-A-t").unwrap(), TriggerPhase::Press)
+            .unwrap()
+            .action,
+        ActionConfig::Close
+    );
+    // `[[keybind]]` overrides `[keybinds]` on the same Press phase.
+    assert_eq!(
+        validated
+            .lookup_keybind(&KeyCombo::parse("W-q").unwrap(), TriggerPhase::Press)
+            .unwrap()
+            .action,
+        ActionConfig::Close
+    );
+}
+
+#[test]
+fn compact_keybinds_validation_errors_and_source_attribution() {
+    let dir = TempDir::new().unwrap();
+    let bad_empty_exec = write_file(
+        dir.path(),
+        "conf.d/bad_exec.toml",
+        "[keybinds]\n\"W-x\" = []\n",
+    );
+    let bad_combo = write_file(
+        dir.path(),
+        "conf.d/bad_key.toml",
+        "[keybinds]\n\"BogusKey\" = \"close\"\n",
+    );
+    let bad_ws = write_file(
+        dir.path(),
+        "conf.d/bad_ws.toml",
+        "[keybinds]\n\"W-9\" = { go_to_workspace = 9 }\n",
+    );
+    let root = write_file(dir.path(), "config.toml", "include = [\"conf.d/*.toml\"]\n");
+
+    let errs = load_and_validate(&root).unwrap_err();
+    assert!(errs.iter().any(|e| matches!(
+        e,
+        ConfigError::InvalidAction { path, key, .. }
+            if path == &fs::canonicalize(&bad_empty_exec).unwrap() && key == "W-x"
+    )));
+    assert!(errs.iter().any(|e| matches!(
+        e,
+        ConfigError::InvalidKeybind { path, key, .. }
+            if path == &fs::canonicalize(&bad_combo).unwrap() && key == "BogusKey"
+    )));
+    assert!(errs.iter().any(|e| matches!(
+        e,
+        ConfigError::InvalidAction { path, key, .. }
+            if path == &fs::canonicalize(&bad_ws).unwrap() && key == "W-9"
+    )));
+
+    // Unknown action field in `[keybinds]` is rejected cleanly by deny_unknown_fields.
+    let errs_unknown = load_from_str(
+        "[keybinds]\n\"W-q\" = { nonexistent_action = true }\n",
+        Path::new("/tmp/virtual/config.toml"),
+    )
+    .unwrap_err();
+    assert!(errs_unknown
+        .iter()
+        .any(|e| matches!(e, ConfigError::Schema { .. })));
+}

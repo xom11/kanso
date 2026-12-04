@@ -69,6 +69,7 @@ pub struct Config {
     pub xwayland: XwaylandConfig,
     pub launcher: Option<LauncherConfig>,
     pub autostart: Vec<AutostartConfig>,
+    pub keybinds: BTreeMap<String, ActionConfig>,
     pub keybind: Vec<KeybindConfig>,
     pub window_rule: Vec<WindowRuleConfig>,
 }
@@ -428,7 +429,7 @@ impl<'de> Deserialize<'de> for ActionConfig {
             type Value = ActionConfig;
 
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("an action name string or action table")
+                f.write_str("an action name string, exec command array, or action table")
             }
 
             fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
@@ -440,6 +441,15 @@ impl<'de> Deserialize<'de> for ActionConfig {
                 }
                 RawActionConfig::deserialize(serde::de::value::StrDeserializer::new(value))
                     .map(ActionConfig::from)
+            }
+
+            fn visit_seq<A>(self, seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let argv =
+                    Vec::<String>::deserialize(serde::de::value::SeqAccessDeserializer::new(seq))?;
+                Ok(ActionConfig::Exec(argv))
             }
 
             fn visit_map<M>(self, map: M) -> Result<Self::Value, M::Error>

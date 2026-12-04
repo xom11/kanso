@@ -55,6 +55,7 @@ struct LoadState {
     merged: toml::Table,
     env_sources: BTreeMap<String, PathBuf>,
     autostart_sources: Vec<PathBuf>,
+    keybinds_sources: BTreeMap<String, PathBuf>,
     keybind_sources: Vec<PathBuf>,
     rule_sources: Vec<PathBuf>,
     errors: Vec<ConfigError>,
@@ -81,6 +82,7 @@ pub fn load_and_validate(path: &Path) -> Result<ValidatedConfig, Vec<ConfigError
         merged: toml::Table::new(),
         env_sources: BTreeMap::new(),
         autostart_sources: Vec::new(),
+        keybinds_sources: BTreeMap::new(),
         keybind_sources: Vec::new(),
         rule_sources: Vec::new(),
         errors: Vec::new(),
@@ -98,6 +100,7 @@ pub fn load_and_validate(path: &Path) -> Result<ValidatedConfig, Vec<ConfigError
         state.loaded_files,
         state.env_sources,
         state.autostart_sources,
+        state.keybinds_sources,
         state.keybind_sources,
         state.rule_sources,
         state.errors,
@@ -134,6 +137,7 @@ pub fn load_from_str(
         merged: toml::Table::new(),
         env_sources: BTreeMap::new(),
         autostart_sources: Vec::new(),
+        keybinds_sources: BTreeMap::new(),
         keybind_sources: Vec::new(),
         rule_sources: Vec::new(),
         errors: Vec::new(),
@@ -143,6 +147,7 @@ pub fn load_from_str(
     state.visit_stack.pop();
 
     record_env_sources(&table, virtual_path, &mut state.env_sources);
+    record_keybinds_sources(&table, virtual_path, &mut state.keybinds_sources);
     let autostart_count = count_array_len(&table, "autostart");
     let keybind_count = count_array_len(&table, "keybind");
     let rule_count = count_array_len(&table, "window_rule");
@@ -169,6 +174,7 @@ pub fn load_from_str(
         state.loaded_files,
         state.env_sources,
         state.autostart_sources,
+        state.keybinds_sources,
         state.keybind_sources,
         state.rule_sources,
         state.errors,
@@ -226,6 +232,7 @@ fn load_file_recursive(canonical_path: &Path, is_root: bool, state: &mut LoadSta
     state.loaded_files.push(canonical_path.to_path_buf());
 
     record_env_sources(&table, canonical_path, &mut state.env_sources);
+    record_keybinds_sources(&table, canonical_path, &mut state.keybinds_sources);
     let autostart_count = count_array_len(&table, "autostart");
     let keybind_count = count_array_len(&table, "keybind");
     let rule_count = count_array_len(&table, "window_rule");
@@ -330,6 +337,18 @@ fn record_env_sources(
     }
 }
 
+fn record_keybinds_sources(
+    table: &toml::Table,
+    source: &Path,
+    keybinds_sources: &mut BTreeMap<String, PathBuf>,
+) {
+    if let Some(toml::Value::Table(kb_tbl)) = table.get("keybinds") {
+        for key in kb_tbl.keys() {
+            keybinds_sources.insert(key.clone(), source.to_path_buf());
+        }
+    }
+}
+
 fn count_array_len(table: &toml::Table, key: &str) -> usize {
     match table.get(key) {
         Some(toml::Value::Array(items)) => items.len(),
@@ -364,6 +383,23 @@ fn deep_merge_tables(
             }
         }
 
+        // Replace per-key values in `[keybinds]` wholesale so overriding a table action
+        // (e.g. `{ snap = ... }`) with another table action (`{ exec = ... }`) never merges fields.
+        if is_top_level && key == "keybinds" && value.is_table() {
+            match (base.get_mut(&key), value) {
+                (Some(toml::Value::Table(existing)), toml::Value::Table(overlay_map)) => {
+                    for (kb_key, kb_val) in overlay_map {
+                        existing.insert(kb_key, kb_val);
+                    }
+                    continue;
+                }
+                (_, val) => {
+                    base.insert(key, val);
+                    continue;
+                }
+            }
+        }
+
         match (base.get_mut(&key), value) {
             (Some(toml::Value::Table(existing_tbl)), toml::Value::Table(overlay_tbl)) => {
                 deep_merge_tables(existing_tbl, overlay_tbl, keep_include, false);
@@ -382,6 +418,7 @@ fn finalize_and_validate(
     loaded_files: Vec<PathBuf>,
     env_sources: BTreeMap<String, PathBuf>,
     autostart_sources: Vec<PathBuf>,
+    keybinds_sources: BTreeMap<String, PathBuf>,
     keybind_sources: Vec<PathBuf>,
     rule_sources: Vec<PathBuf>,
     mut errors: Vec<ConfigError>,
@@ -430,7 +467,8 @@ fn finalize_and_validate(
         resolve_and_load_launcher(&config, root_path, &mut errors);
 
     let launcher_len = launcher_table.as_ref().map_or(0, |t| t.entries.len());
-    let mut keybinds = Vec::with_capacity(launcher_len + config.keybind.len());
+    let mut keybinds =
+        Vec::with_capacity(launcher_len + config.keybinds.len() + config.keybind.len());
     let mut keybind_index: BTreeMap<(KeyCombo, TriggerPhase), usize> = BTreeMap::new();
 
     if let Some(ref table) = launcher_table {
@@ -465,6 +503,53 @@ fn finalize_and_validate(
             });
             keybind_index.insert((combo, TriggerPhase::Press), pos);
         }
+    }
+
+    let mut map_keybinds: Vec<(usize, &String, &ActionConfig, PathBuf)> =
+        Vec::with_capacity(config.keybinds.len());
+    for (raw_key, action) in &config.keybinds {
+        let source_file = keybinds_sources
+            .get(raw_key)
+            .cloned()
+            .unwrap_or_else(|| root_path.to_path_buf());
+        let file_rank = loaded_files
+            .iter()
+            .position(|p| p == &source_file)
+            .unwrap_or(usize::MAX);
+        map_keybinds.push((file_rank, raw_key, action, source_file));
+    }
+    map_keybinds.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+
+    for (_, raw_key, action, source_file) in map_keybinds {
+        let combo = match KeyCombo::parse(raw_key) {
+            Ok(c) => c,
+            Err(message) => {
+                errors.push(ConfigError::InvalidKeybind {
+                    path: source_file,
+                    key: raw_key.clone(),
+                    message,
+                });
+                continue;
+            }
+        };
+
+        if let Err(message) = validate_action(action, config.general.workspaces) {
+            errors.push(ConfigError::InvalidAction {
+                path: source_file,
+                key: raw_key.clone(),
+                message,
+            });
+            continue;
+        }
+
+        let pos = keybinds.len();
+        keybinds.push(ValidatedKeybind {
+            combo: combo.clone(),
+            on: TriggerPhase::Press,
+            action: action.clone(),
+            source_file,
+        });
+        keybind_index.insert((combo, TriggerPhase::Press), pos);
     }
 
     for (idx, kb) in config.keybind.iter().enumerate() {

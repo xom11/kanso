@@ -201,6 +201,15 @@ action = { exec = ["dictate-ctl", "stop"] }
 
 # --- Core Launch & Window Actions ---
 # Both dash notation (`W-Return`) and plus notation (`ctrl+super+alt+slash`) work.
+# Note: Press-only bindings can also be written compactly under `[keybinds]` with
+# string actions, inline action tables, or command arrays, e.g.:
+#
+# [keybinds]
+# "W-Return" = ["foot"]
+# "W-q" = "close"
+# "W-Left" = { snap = { edge = "left" } }
+#
+# Use `[[keybind]]` whenever you need `on = "release"` or explicit per-entry overrides.
 
 [[keybind]]
 key = "W-Return"
