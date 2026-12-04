@@ -17,8 +17,8 @@ use smithay::backend::renderer::utils::{on_commit_buffer_handler, RendererSurfac
 use smithay::delegate_dispatch2;
 use smithay::desktop::{
     find_popup_root_surface, get_popup_toplevel_coords, layer_map_for_output, LayerSurface,
-    PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab, PopupUngrabStrategy, Space,
-    Window, WindowSurfaceType,
+    PopupGrab, PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab, PopupUngrabStrategy,
+    Space, Window, WindowSurfaceType,
 };
 use smithay::input::keyboard::{KeymapFile, LedState, XkbConfig};
 use smithay::input::pointer::{CursorImageAttributes, CursorImageStatus, Focus, PointerHandle};
@@ -43,9 +43,9 @@ use smithay::utils::{
 };
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
-    add_blocker, add_pre_commit_hook, get_parent, with_states, with_surface_tree_upward,
-    BufferAssignment, CompositorClientState, CompositorHandler, CompositorState,
-    SubsurfaceCachedState, SurfaceAttributes, TraversalAction,
+    add_blocker, add_pre_commit_hook, get_parent, with_states, BufferAssignment,
+    CompositorClientState, CompositorHandler, CompositorState, SubsurfaceCachedState,
+    SurfaceAttributes,
 };
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::get_dmabuf;
@@ -218,6 +218,19 @@ pub struct PendingToplevel {
     pub initial_minimize: bool,
 }
 
+/// Active grabbed popup chain tracked alongside seat grabs.
+pub struct PopupGrabState<B: BackendOps + 'static> {
+    pub root: WlSurface,
+    pub grab: PopupGrab<KansoState<B>>,
+    pub has_keyboard_grab: bool,
+}
+
+struct ImPopupParentBounds {
+    output_geo: Rectangle<i32, Logical>,
+    surface_origin: Point<i32, Logical>,
+    sub_offset: Point<i32, Logical>,
+}
+
 /// Central compositor state parameterized over [`BackendOps`].
 pub struct KansoState<B: BackendOps + 'static> {
     pub backend: B,
@@ -295,6 +308,9 @@ pub struct KansoState<B: BackendOps + 'static> {
     pub idle_inhibit_surfaces: HashMap<ObjectId, (WlSurface, usize)>,
     pub pending_session_locker: Option<SessionLocker>,
     pub last_focused_window: Option<WindowId>,
+    pub active_popup_grab: Option<PopupGrabState<B>>,
+    pub on_demand_layer_focus: Option<LayerSurface>,
+    pub pointer_focus_dirty: bool,
 }
 
 impl<B: BackendOps + 'static> KansoState<B> {
@@ -558,6 +574,9 @@ impl<B: BackendOps + 'static> KansoState<B> {
             idle_inhibit_surfaces: HashMap::new(),
             pending_session_locker: None,
             last_focused_window: None,
+            active_popup_grab: None,
+            on_demand_layer_focus: None,
+            pointer_focus_dirty: false,
         })
     }
 
@@ -620,6 +639,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
         );
         match outcome {
             LaunchOutcome::FocusWindow(id) => {
+                self.on_demand_layer_focus = None;
                 let _ = self.wm.focus_window(id);
                 self.sync_wm_to_wayland();
                 self.broadcast_workspace_change_if_needed(prev_ws);
@@ -1168,14 +1188,28 @@ impl<B: BackendOps + 'static> KansoState<B> {
             }
         }
 
-        // Synchronize keyboard focus (lock surface > exclusive layer > focused window).
+        self.refresh_popup_grab();
+        let exclusive_layer = if self.is_session_locked() {
+            None
+        } else {
+            self.exclusive_keyboard_layer()
+        };
+        let on_demand_layer = if self.is_session_locked() || exclusive_layer.is_some() {
+            None
+        } else {
+            self.active_on_demand_layer()
+        };
+
+        // Synchronize keyboard focus (lock surface > exclusive layer > on-demand layer > focused window).
         let serial = SERIAL_COUNTER.next_serial();
         let desired_focus = if self.is_session_locked() {
             self.outputs
                 .iter()
                 .find_map(|o| o.lock_surface.as_ref())
                 .map(|ls| FocusTarget(ls.wl_surface().clone()))
-        } else if let Some(layer) = self.exclusive_keyboard_layer() {
+        } else if let Some(layer) = exclusive_layer {
+            Some(FocusTarget(layer.wl_surface().clone()))
+        } else if let Some(layer) = on_demand_layer {
             Some(FocusTarget(layer.wl_surface().clone()))
         } else {
             focused_id
@@ -1183,8 +1217,21 @@ impl<B: BackendOps + 'static> KansoState<B> {
                 .map(|m| FocusTarget(m.toplevel.wl_surface().clone()))
         };
 
+        let same_grab_root = self
+            .active_popup_grab
+            .as_ref()
+            .is_some_and(|g| desired_focus.as_ref().is_some_and(|f| f.0 == g.root));
+        if self.active_popup_grab.is_some() && !same_grab_root {
+            self.dismiss_active_popup_grab();
+        }
+
+        let holding_popup_kb_grab = self
+            .active_popup_grab
+            .as_ref()
+            .is_some_and(|g| g.has_keyboard_grab && same_grab_root);
+
         if let Some(keyboard) = self.seat.get_keyboard() {
-            if keyboard.current_focus() != desired_focus {
+            if !holding_popup_kb_grab && keyboard.current_focus() != desired_focus {
                 let clearing = desired_focus.is_none();
                 keyboard.set_focus(self, desired_focus, serial);
                 if clearing {
@@ -1208,6 +1255,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
         }
 
         self.reconcile_idle_inhibition();
+        self.schedule_pointer_focus_update();
         self.backend.request_redraw();
     }
 
@@ -1256,6 +1304,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
                 Response::FocusedWindow { window }
             }
             Request::FocusWindow { id } => {
+                self.on_demand_layer_focus = None;
                 let prev_ws = self.wm.active_workspace().get();
                 match self.wm.focus_window(WindowId(id)) {
                     Ok(()) => {
@@ -1269,6 +1318,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
                 }
             }
             Request::CloseWindow { id } => {
+                self.on_demand_layer_focus = None;
                 let target = id.map(WindowId).or_else(|| self.wm.focused_window());
                 if let Some(win_id) = target {
                     if self.windows.contains_key(&win_id) {
@@ -1307,6 +1357,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
                 Response::Ok
             }
             Request::UnminimizeLast => {
+                self.on_demand_layer_focus = None;
                 let prev_ws = self.wm.active_workspace().get();
                 if self.wm.unminimize_last().is_some() {
                     self.sync_wm_to_wayland();
@@ -1315,6 +1366,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
                 Response::Ok
             }
             Request::MruPingPong => {
+                self.on_demand_layer_focus = None;
                 let prev_ws = self.wm.active_workspace().get();
                 if self.wm.mru_ping_pong().is_some() {
                     self.sync_wm_to_wayland();
@@ -1323,6 +1375,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
                 Response::Ok
             }
             Request::NextWindow => {
+                self.on_demand_layer_focus = None;
                 let prev_ws = self.wm.active_workspace().get();
                 if self.wm.mru_cycle(1).is_some() {
                     self.sync_wm_to_wayland();
@@ -1331,6 +1384,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
                 Response::Ok
             }
             Request::PreviousWindow => {
+                self.on_demand_layer_focus = None;
                 let prev_ws = self.wm.active_workspace().get();
                 if self.wm.mru_cycle(-1).is_some() {
                     self.sync_wm_to_wayland();
@@ -1495,9 +1549,22 @@ impl<B: BackendOps + 'static> KansoState<B> {
             .map(|o| self.workarea_for_output(o))
             .unwrap_or_else(|| LogicalRect::new(0.0, 0.0, 1280.0, 720.0));
 
-        let buf_size = surface_buffer_size(toplevel.wl_surface()).unwrap_or((800.0, 600.0));
-        let init_w = buf_size.0.clamp(200.0, workarea.width.max(200.0));
-        let init_h = buf_size.1.clamp(150.0, workarea.height.max(150.0));
+        let window = Window::new_wayland_window(toplevel.clone());
+        window.on_commit();
+        let geo_size = window.geometry().size;
+        let logical_size = if geo_size.w > 0 && geo_size.h > 0 {
+            (f64::from(geo_size.w), f64::from(geo_size.h))
+        } else {
+            let scale = output
+                .as_ref()
+                .map(|o| o.current_scale().fractional_scale().max(0.1))
+                .unwrap_or(1.0);
+            surface_buffer_size(toplevel.wl_surface())
+                .map(|(w, h)| (w / scale, h / scale))
+                .unwrap_or((800.0, 600.0))
+        };
+        let init_w = logical_size.0.clamp(1.0, workarea.width.max(1.0));
+        let init_h = logical_size.1.clamp(1.0, workarea.height.max(1.0));
         let offset = ((self.windows.len() % 8) as f64) * 24.0;
         let init_x = workarea.x + ((workarea.width - init_w) * 0.5).max(0.0) + offset;
         let init_y = workarea.y + ((workarea.height - init_h) * 0.5).max(0.0) + offset;
@@ -1511,7 +1578,6 @@ impl<B: BackendOps + 'static> KansoState<B> {
             workarea,
         );
 
-        let window = Window::new_wayland_window(toplevel.clone());
         let ext_handle = self
             .foreign_toplevel_list_state
             .new_toplevel::<Self>(&title, &app_id);
@@ -1548,6 +1614,8 @@ impl<B: BackendOps + 'static> KansoState<B> {
             if let Some(prev_id) = prev_focused {
                 let _ = self.wm.focus_window(prev_id);
             }
+        } else if !locked && self.wm.focused_window() == Some(id) {
+            self.on_demand_layer_focus = None;
         }
 
         if let Some(wm_state) = self.wm.window(id).cloned() {
@@ -1643,9 +1711,8 @@ impl<B: BackendOps + 'static> KansoState<B> {
         let Some(mut target) = out else {
             return;
         };
-        let win_geo = managed.window.geometry();
         target.loc -= get_popup_toplevel_coords(&PopupKind::Xdg(popup.clone()));
-        target.loc -= win_loc + win_geo.loc;
+        target.loc -= win_loc;
 
         popup.with_pending_state(|state| {
             state.geometry = state.positioner.get_unconstrained_geometry(target);
@@ -1869,6 +1936,7 @@ impl<B: BackendOps + 'static> CompositorHandler for KansoState<B> {
                 managed.window.on_commit();
             }
             if &root == surface {
+                let mut layout_changed = false;
                 let buffer_offset = with_states(surface, |states| {
                     states
                         .cached_state
@@ -1878,16 +1946,33 @@ impl<B: BackendOps + 'static> CompositorHandler for KansoState<B> {
                         .take()
                 });
                 if let Some(delta) = buffer_offset {
-                    if let Some(wm_state) = self.wm.window(win_id) {
-                        let mut rect = wm_state.rect;
-                        rect.x += delta.x as f64;
-                        rect.y += delta.y as f64;
-                        let _ = self.wm.move_window(win_id, rect);
-                        self.sync_wm_to_wayland();
+                    if let Ok(true) =
+                        self.wm
+                            .shift_floating_window(win_id, delta.x as f64, delta.y as f64)
+                    {
+                        layout_changed = true;
                     }
                 }
                 if !surface_has_buffer(surface) {
                     self.unmap_toplevel_surface(&root_id, true);
+                } else {
+                    let geo_size = self
+                        .windows
+                        .get(&win_id)
+                        .map(|m| m.window.geometry().size)
+                        .unwrap_or_default();
+                    if geo_size.w > 0 && geo_size.h > 0 {
+                        if let Ok(true) = self.wm.sync_client_size(
+                            win_id,
+                            f64::from(geo_size.w),
+                            f64::from(geo_size.h),
+                        ) {
+                            layout_changed = true;
+                        }
+                    }
+                    if layout_changed {
+                        self.sync_wm_to_wayland();
+                    }
                 }
             }
         } else if let Some(pending) = self.pending_toplevels.get(&root_id) {
@@ -2024,19 +2109,11 @@ impl<B: BackendOps + 'static> CompositorHandler for KansoState<B> {
             }
         }
 
-        with_surface_tree_upward(
-            surface,
-            (),
-            |_, _, _| TraversalAction::DoChildren(()),
-            |s, _, _| {
-                if let Some(PopupKind::Xdg(ref popup)) = self.popups.find_popup(s) {
-                    if !popup.is_initial_configure_sent() {
-                        let _ = popup.send_configure();
-                    }
-                }
-            },
-            |_, _, _| true,
-        );
+        if let Some(PopupKind::Xdg(ref popup)) = self.popups.find_popup(surface) {
+            if !popup.is_initial_configure_sent() {
+                let _ = popup.send_configure();
+            }
+        }
 
         self.request_redraw_for_surface(surface);
     }
@@ -2074,23 +2151,20 @@ impl<B: BackendOps + 'static> SeatHandler for KansoState<B> {
         let focus = target.and_then(|t| dh.get_client(t.0.id()).ok());
         set_data_device_focus(dh, seat, focus.clone());
         set_primary_focus(dh, seat, focus);
-
-        let new_surf = target.map(|t| t.0.clone());
-        let text_input = seat.text_input();
-        if text_input.focus() != new_surf {
-            if !seat.input_method().keyboard_grabbed() {
-                self.ensure_physical_keymap_active();
-            }
-            text_input.leave();
-            text_input.set_focus(new_surf.clone());
-            if new_surf.is_some() {
-                text_input.enter();
-            }
+        if self.active_keymap_owner != KeymapOwner::Physical
+            && !seat.input_method().keyboard_grabbed()
+        {
+            self.handle.insert_idle(|state| {
+                if !state.seat.input_method().keyboard_grabbed() {
+                    state.ensure_physical_keymap_active();
+                }
+            });
         }
     }
 
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
         self.cursor_status = image;
+        self.backend.request_redraw();
     }
 
     fn led_state_changed(&mut self, _seat: &Seat<Self>, led_state: LedState) {
@@ -2103,6 +2177,7 @@ impl<B: BackendOps + 'static> TabletSeatHandler for KansoState<B> {
 
     fn tablet_tool_image(&mut self, _tool: &TabletToolDescriptor, image: CursorImageStatus) {
         self.cursor_status = image;
+        self.backend.request_redraw();
     }
 }
 
@@ -2284,42 +2359,64 @@ impl<B: BackendOps + 'static> XdgShellHandler for KansoState<B> {
     }
 
     fn grab(&mut self, surface: PopupSurface, seat: wl_seat::WlSeat, serial: Serial) {
-        if self.is_session_locked() {
-            return;
-        }
-        let Some(seat) = Seat::<Self>::from_resource(&seat) else {
-            return;
-        };
         let kind = PopupKind::Xdg(surface);
         let Ok(root) = find_popup_root_surface(&kind) else {
             return;
         };
+        if self.is_session_locked() && !self.is_lock_surface(&root) {
+            let _ = PopupManager::dismiss_popup(&root, &kind);
+            return;
+        }
+        let Some(seat) = Seat::<Self>::from_resource(&seat) else {
+            let _ = PopupManager::dismiss_popup(&root, &kind);
+            return;
+        };
+        if !self.popup_root_can_grab(&root) {
+            let _ = PopupManager::dismiss_popup(&root, &kind);
+            return;
+        }
         let Ok(mut grab) = self
             .popups
-            .grab_popup(FocusTarget(root), kind, &seat, serial)
+            .grab_popup(FocusTarget(root.clone()), kind, &seat, serial)
         else {
             return;
         };
-        if let Some(keyboard) = seat.get_keyboard() {
-            if keyboard.is_grabbed()
-                && !(keyboard.has_grab(serial)
-                    || keyboard.has_grab(grab.previous_serial().unwrap_or(serial)))
-            {
-                grab.ungrab(PopupUngrabStrategy::All);
-                return;
+
+        // Never overwrite an active zwp_input_method_keyboard_grab_v2 with PopupKeyboardGrab
+        // (and never attach keyboard grabs to non-focusable layer shells).
+        let can_take_kb_grab =
+            !seat.input_method().keyboard_grabbed() && !self.is_non_focusable_layer(&root);
+        if can_take_kb_grab {
+            if let Some(keyboard) = seat.get_keyboard() {
+                if keyboard.is_grabbed()
+                    && !(keyboard.has_grab(serial)
+                        || grab
+                            .previous_serial()
+                            .is_some_and(|prev| keyboard.has_grab(prev)))
+                {
+                    grab.ungrab(PopupUngrabStrategy::All);
+                    return;
+                }
+                keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
             }
-            keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
         }
         if let Some(pointer) = seat.get_pointer() {
             if pointer.is_grabbed()
                 && !(pointer.has_grab(serial)
-                    || pointer.has_grab(grab.previous_serial().unwrap_or(serial)))
+                    || grab
+                        .previous_serial()
+                        .is_some_and(|prev| pointer.has_grab(prev)))
             {
                 grab.ungrab(PopupUngrabStrategy::All);
                 return;
             }
             pointer.set_grab(self, PopupPointerGrab::new(&grab), serial, Focus::Keep);
         }
+        self.active_popup_grab = Some(PopupGrabState {
+            root,
+            grab,
+            has_keyboard_grab: can_take_kb_grab,
+        });
     }
 
     fn move_request(&mut self, surface: ToplevelSurface, seat: wl_seat::WlSeat, serial: Serial) {
@@ -2499,35 +2596,11 @@ impl<B: BackendOps + 'static> XdgShellHandler for KansoState<B> {
     }
 
     fn app_id_changed(&mut self, surface: ToplevelSurface) {
-        let key = surface.wl_surface().id();
-        let Some(win_id) = self.surface_to_window.get(&key).copied() else {
-            return;
-        };
-        let (app_id, _) = read_toplevel_metadata(surface.wl_surface());
-        let _ = self.wm.update_window_app_id(win_id, app_id.clone());
-        if let Some(managed) = self.windows.get(&win_id) {
-            if let Some(ref ext) = managed.ext_foreign_handle {
-                ext.send_app_id(&app_id);
-                ext.send_done();
-            }
-        }
-        self.sync_wm_to_wayland();
+        self.handle_metadata_change(&surface, true);
     }
 
     fn title_changed(&mut self, surface: ToplevelSurface) {
-        let key = surface.wl_surface().id();
-        let Some(win_id) = self.surface_to_window.get(&key).copied() else {
-            return;
-        };
-        let (_, title) = read_toplevel_metadata(surface.wl_surface());
-        let _ = self.wm.update_window_title(win_id, title.clone());
-        if let Some(managed) = self.windows.get(&win_id) {
-            if let Some(ref ext) = managed.ext_foreign_handle {
-                ext.send_title(&title);
-                ext.send_done();
-            }
-        }
-        self.sync_wm_to_wayland();
+        self.handle_metadata_change(&surface, false);
     }
 
     fn ack_configure(&mut self, _surface: WlSurface, _configure: Configure) {}
@@ -2698,6 +2771,172 @@ impl<B: BackendOps + 'static> KansoState<B> {
             .unwrap_or(1.0)
     }
 
+    fn handle_metadata_change(&mut self, surface: &ToplevelSurface, is_app_id: bool) {
+        let key = surface.wl_surface().id();
+        let Some(win_id) = self.surface_to_window.get(&key).copied() else {
+            return;
+        };
+        let prev_focus = self.wm.focused_window();
+        let prev_rule_state = self
+            .wm
+            .window(win_id)
+            .map(|w| (w.workspace, w.always_on_top, w.decoration, w.inhibit_idle));
+        let (app_id, title) = read_toplevel_metadata(surface.wl_surface());
+        if is_app_id {
+            let _ = self.wm.update_window_app_id(win_id, app_id.clone());
+        } else {
+            let _ = self.wm.update_window_title(win_id, title.clone());
+        }
+        if let Some(managed) = self.windows.get(&win_id) {
+            if let Some(ref ext) = managed.ext_foreign_handle {
+                if is_app_id {
+                    ext.send_app_id(&app_id);
+                } else {
+                    ext.send_title(&title);
+                }
+                ext.send_done();
+            }
+        }
+        let next_focus = self.wm.focused_window();
+        let next_rule_state = self
+            .wm
+            .window(win_id)
+            .map(|w| (w.workspace, w.always_on_top, w.decoration, w.inhibit_idle));
+        if prev_focus != next_focus || prev_rule_state != next_rule_state {
+            self.sync_wm_to_wayland();
+        } else if let Some(wm_state) = self.wm.window(win_id).cloned() {
+            let out = self.output_by_name(wm_state.output.as_str());
+            let activated = !self.is_session_locked() && next_focus == Some(win_id);
+            self.wlr_foreign_toplevel_state
+                .sync_toplevel(&wm_state, out.as_ref(), activated);
+        }
+    }
+
+    pub fn refresh_popup_grab(&mut self) {
+        let Some(grab_state) = self.active_popup_grab.take() else {
+            return;
+        };
+        if !grab_state.grab.has_ended() {
+            self.active_popup_grab = Some(grab_state);
+            return;
+        }
+        if grab_state.has_keyboard_grab {
+            if let Some(kb) = self.seat.get_keyboard() {
+                if kb.is_grabbed()
+                    && (kb.has_grab(grab_state.grab.serial())
+                        || grab_state
+                            .grab
+                            .previous_serial()
+                            .is_some_and(|prev| kb.has_grab(prev)))
+                {
+                    kb.unset_grab(self);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn dismiss_active_popup_grab(&mut self) {
+        let Some(mut grab_state) = self.active_popup_grab.take() else {
+            return;
+        };
+        let _ = grab_state.grab.ungrab(PopupUngrabStrategy::All);
+        if grab_state.has_keyboard_grab {
+            if let Some(kb) = self.seat.get_keyboard() {
+                if kb.is_grabbed()
+                    && (kb.has_grab(grab_state.grab.serial())
+                        || grab_state
+                            .grab
+                            .previous_serial()
+                            .is_some_and(|prev| kb.has_grab(prev)))
+                {
+                    kb.unset_grab(self);
+                }
+            }
+        }
+        let serial = SERIAL_COUNTER.next_serial();
+        let now = InputTime::now();
+        let pointer = self.pointer.clone();
+        if pointer.is_grabbed()
+            && (pointer.has_grab(grab_state.grab.serial())
+                || grab_state
+                    .grab
+                    .previous_serial()
+                    .is_some_and(|prev| pointer.has_grab(prev)))
+        {
+            pointer.unset_grab(self, serial, now);
+        }
+    }
+
+    fn is_non_focusable_layer(&self, root: &WlSurface) -> bool {
+        for mo in &self.outputs {
+            if !mo.enabled {
+                continue;
+            }
+            let map = layer_map_for_output(&mo.output);
+            if let Some(layer) = map.layer_for_surface(root, WindowSurfaceType::TOPLEVEL) {
+                return !layer.can_receive_keyboard_focus();
+            }
+        }
+        false
+    }
+
+    fn popup_root_can_grab(&self, root: &WlSurface) -> bool {
+        if self.is_session_locked() {
+            return self.is_lock_surface(root);
+        }
+        if self.exclusive_keyboard_layer().is_some() {
+            if self.surface_to_window.contains_key(&root.id()) {
+                return false;
+            }
+            for mo in &self.outputs {
+                if !mo.enabled {
+                    continue;
+                }
+                let map = layer_map_for_output(&mo.output);
+                if let Some(layer) = map.layer_for_surface(root, WindowSurfaceType::TOPLEVEL) {
+                    return layer.layer() == Layer::Overlay
+                        || layer.cached_state().keyboard_interactivity
+                            == KeyboardInteractivity::Exclusive;
+                }
+            }
+            return false;
+        }
+        if let Some(win_id) = self.surface_to_window.get(&root.id()).copied() {
+            return self.wm.focused_window() == Some(win_id);
+        }
+        for mo in &self.outputs {
+            if !mo.enabled {
+                continue;
+            }
+            let map = layer_map_for_output(&mo.output);
+            if map
+                .layer_for_surface(root, WindowSurfaceType::TOPLEVEL)
+                .is_some()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn active_on_demand_layer(&mut self) -> Option<LayerSurface> {
+        let valid = self.on_demand_layer_focus.as_ref().is_some_and(|layer| {
+            layer.alive()
+                && layer.cached_state().keyboard_interactivity == KeyboardInteractivity::OnDemand
+                && self.outputs.iter().filter(|mo| mo.enabled).any(|mo| {
+                    layer_map_for_output(&mo.output)
+                        .layers()
+                        .any(|l| l == layer)
+                })
+        });
+        if valid {
+            self.on_demand_layer_focus.clone()
+        } else {
+            self.on_demand_layer_focus = None;
+            None
+        }
+    }
+
     fn surface_global_origin(&self, surface: &WlSurface) -> Option<Point<f64, Logical>> {
         if !surface.alive() {
             return None;
@@ -2712,7 +2951,8 @@ impl<B: BackendOps + 'static> KansoState<B> {
                 .window(win_id)
                 .map(|w| Point::from((w.rect.x, w.rect.y)))
                 .unwrap_or_else(|| mapped_loc.to_f64());
-            return Some(base + sub_offset.to_f64());
+            let geo_loc = managed.window.geometry().loc.to_f64();
+            return Some(base - geo_loc + sub_offset.to_f64());
         }
 
         if self.power.is_locked() {
@@ -2752,10 +2992,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
         None
     }
 
-    fn im_popup_parent_bounds(
-        &self,
-        surface: &ImPopupSurface,
-    ) -> Option<(Rectangle<i32, Logical>, Point<i32, Logical>)> {
+    fn im_popup_parent_bounds(&self, surface: &ImPopupSurface) -> Option<ImPopupParentBounds> {
         let parent = surface.get_parent()?;
         let (root, sub_offset) = Self::root_and_subsurface_offset(&parent.surface);
 
@@ -2765,7 +3002,12 @@ impl<B: BackendOps + 'static> KansoState<B> {
             let out_geo = self
                 .output_for_window(win_id)
                 .and_then(|o| self.space.output_geometry(&o))?;
-            return Some((out_geo, win_loc + sub_offset));
+            let surface_origin = win_loc - managed.window.geometry().loc;
+            return Some(ImPopupParentBounds {
+                output_geo: out_geo,
+                surface_origin,
+                sub_offset,
+            });
         }
 
         for mo in &self.outputs {
@@ -2778,7 +3020,11 @@ impl<B: BackendOps + 'static> KansoState<B> {
             let map = layer_map_for_output(&mo.output);
             if let Some(layer) = map.layer_for_surface(&root, WindowSurfaceType::TOPLEVEL) {
                 if let Some(layer_geo) = map.layer_geometry(layer) {
-                    return Some((out_geo, out_geo.loc + layer_geo.loc + sub_offset));
+                    return Some(ImPopupParentBounds {
+                        output_geo: out_geo,
+                        surface_origin: out_geo.loc + layer_geo.loc,
+                        sub_offset,
+                    });
                 }
             }
         }
@@ -2796,9 +3042,15 @@ impl<B: BackendOps + 'static> KansoState<B> {
                 .unwrap_or_default()
         });
 
-        if let Some((out_geo, parent_origin)) = self.im_popup_parent_bounds(surface) {
-            let mut gx = parent_origin.x + loc.x;
-            let mut gy = parent_origin.y + loc.y;
+        if let Some(ImPopupParentBounds {
+            output_geo: out_geo,
+            surface_origin,
+            sub_offset,
+        }) = self.im_popup_parent_bounds(surface)
+        {
+            let cursor_origin = surface_origin + sub_offset;
+            let mut gx = cursor_origin.x + loc.x;
+            let mut gy = cursor_origin.y + loc.y;
             let out_right = out_geo.loc.x + out_geo.size.w;
             let out_bottom = out_geo.loc.y + out_geo.size.h;
             if gx + popup_size.w > out_right {
@@ -2808,7 +3060,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
                 gx = out_geo.loc.x;
             }
             if gy + popup_size.h > out_bottom {
-                let above_y = parent_origin.y + text_rect.loc.y - popup_size.h;
+                let above_y = cursor_origin.y + text_rect.loc.y - popup_size.h;
                 if above_y >= out_geo.loc.y {
                     gy = above_y;
                 } else {
@@ -2818,7 +3070,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
             if gy < out_geo.loc.y {
                 gy = out_geo.loc.y;
             }
-            loc = Point::from((gx - parent_origin.x, gy - parent_origin.y));
+            loc = Point::from((gx - surface_origin.x, gy - surface_origin.y));
         }
         surface.set_location(loc);
     }
@@ -2900,12 +3152,15 @@ impl<B: BackendOps + 'static> SessionLockHandler for KansoState<B> {
         for output in self.screencopy_state.pending_outputs() {
             self.screencopy_state.fail_output_frames(&output);
         }
+        self.dismiss_active_popup_grab();
+        self.on_demand_layer_focus = None;
         self.dnd_icon = None;
         self.cursor_position_hint = None;
+        let serial = SERIAL_COUNTER.next_serial();
         if let Some(kb) = self.seat.get_keyboard() {
+            kb.set_focus(self, None, serial);
             kb.unset_grab(self);
         }
-        let serial = SERIAL_COUNTER.next_serial();
         let now = InputTime::now();
         let pointer = self.pointer.clone();
         pointer.unset_grab(self, serial, now);

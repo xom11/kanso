@@ -682,6 +682,21 @@ pub fn run(
                 InputEvent::DeviceRemoved { device } => {
                     data.backend.keyboards.retain(|d| d != device);
                     data.backend.input_devices.retain(|d| d != device);
+                    if data.backend.keyboards.is_empty() {
+                        if let Some(kb) = data.seat.get_keyboard() {
+                            kb.release_source(data, smithay::input::keyboard::KeyboardSource::MAIN);
+                        }
+                        data.keybind_tracker.reset();
+                    }
+                }
+                InputEvent::Keyboard { event: kb_ev } => {
+                    use smithay::backend::input::{KeyState, KeyboardKeyEvent as _};
+                    let count = kb_ev.count();
+                    if (kb_ev.state() == KeyState::Pressed && count > 1)
+                        || (kb_ev.state() == KeyState::Released && count > 0)
+                    {
+                        return;
+                    }
                 }
                 _ => {}
             }
@@ -693,6 +708,10 @@ pub fn run(
         .handle()
         .insert_source(session_notifier, move |event, _, data| match event {
             SessionEvent::PauseSession => {
+                if let Some(kb) = data.seat.get_keyboard() {
+                    kb.release_source(data, smithay::input::keyboard::KeyboardSource::MAIN);
+                }
+                data.keybind_tracker.reset();
                 libinput_context.suspend();
                 info!("session paused");
                 for dev in data.backend.backends.values_mut() {

@@ -9,7 +9,7 @@ use smithay::backend::input::{
 };
 use smithay::desktop::{layer_map_for_output, WindowSurfaceType};
 use smithay::input::keyboard::{
-    keysyms, FilterResult, Keycode, KeymapFile, KeysymHandle, ModifiersState,
+    keysyms, FilterResult, KeyboardSource, Keycode, KeymapFile, KeysymHandle, ModifiersState,
 };
 use smithay::input::pointer::{
     AxisFrame, ButtonEvent, Focus, GestureHoldBeginEvent, GestureHoldEndEvent,
@@ -23,11 +23,13 @@ use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::Resource;
 use smithay::utils::{Logical, Point, Serial, Size, SERIAL_COUNTER};
-use smithay::wayland::compositor::get_parent;
+use smithay::wayland::compositor::{get_parent, with_states};
 use smithay::wayland::input_method::InputMethodSeat;
 use smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitorSeat;
 use smithay::wayland::pointer_constraints::{with_pointer_constraint, PointerConstraint};
 use smithay::wayland::seat::WaylandFocus;
+use smithay::wayland::shell::wlr_layer::KeyboardInteractivity;
+use smithay::wayland::shell::xdg::SurfaceCachedState;
 use smithay::wayland::virtual_keyboard::{
     VirtualKeyboardBackend, VirtualKeyboardHandler, VirtualKeyboardSpecialEvent,
 };
@@ -182,33 +184,52 @@ impl<B: BackendOps + 'static> KansoState<B> {
         }
     }
 
+    /// Handle a physical seat key press/release through the keybind filter and forward to focus/grab.
+    pub(crate) fn handle_physical_key(
+        &mut self,
+        keycode: Keycode,
+        key_state: KeyState,
+        serial: Serial,
+        time: InputTime,
+    ) {
+        self.notify_user_activity();
+        self.ensure_physical_keymap_active();
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        let Some((filter_result, mods_changed)) = keyboard.input_intercept(
+            KeyboardSource::MAIN,
+            self,
+            keycode,
+            key_state,
+            |data, mods, handle| data.handle_key_filter(keycode, key_state, mods, &handle, true),
+        ) else {
+            return;
+        };
+
+        match filter_result {
+            FilterResult::Intercept(actions) => {
+                if mods_changed {
+                    keyboard.advertise_modifier_state(self);
+                }
+                self.execute_keybind_actions(actions);
+            }
+            FilterResult::Forward => {
+                keyboard.input_forward(self, keycode, key_state, serial, time, mods_changed);
+            }
+        }
+    }
+
     /// Process any backend [`InputEvent`].
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
         match event {
             InputEvent::Keyboard { event } => {
-                self.notify_user_activity();
-                if !self.seat.input_method().keyboard_grabbed() {
-                    self.ensure_physical_keymap_active();
-                }
-                let keycode = event.key_code();
-                let key_state = event.state();
-                let time = event.time();
-                let serial = SERIAL_COUNTER.next_serial();
-                let Some(keyboard) = self.seat.get_keyboard() else {
-                    return;
-                };
-                if let Some(actions) = keyboard.input(
-                    self,
-                    keycode,
-                    key_state,
-                    serial,
-                    time,
-                    |data, mods, handle| {
-                        data.handle_key_filter(keycode, key_state, mods, &handle, true)
-                    },
-                ) {
-                    self.execute_keybind_actions(actions);
-                }
+                self.handle_physical_key(
+                    event.key_code(),
+                    event.state(),
+                    SERIAL_COUNTER.next_serial(),
+                    event.time(),
+                );
             }
             InputEvent::PointerMotion { event } => {
                 self.notify_user_activity();
@@ -248,23 +269,22 @@ impl<B: BackendOps + 'static> KansoState<B> {
                     return;
                 };
                 let pos = pointer.current_location();
+                let was_grabbed = pointer.is_grabbed();
 
                 if btn_state == ButtonState::Pressed {
-                    let super_or_alt_held = self
+                    let super_held = self
                         .seat
                         .get_keyboard()
-                        .map(|kb| {
-                            let m = kb.modifier_state();
-                            m.logo || m.alt
-                        })
+                        .map(|kb| kb.modifier_state().logo)
                         .unwrap_or(false);
 
                     if !self.is_session_locked()
-                        && super_or_alt_held
+                        && super_held
                         && (button == BTN_LEFT || button == BTN_RIGHT)
                     {
                         if let Some(hit) = self.surface_under(pos) {
                             if let Some(win_id) = hit.window_id {
+                                self.on_demand_layer_focus = None;
                                 self.focus_and_raise_window(win_id, serial);
                                 if !pointer.is_grabbed() {
                                     let start_data = PointerGrabStartData {
@@ -322,6 +342,13 @@ impl<B: BackendOps + 'static> KansoState<B> {
                     },
                 );
                 pointer.frame(self);
+                if was_grabbed && !pointer.is_grabbed() {
+                    self.refresh_popup_grab();
+                    self.update_pointer_focus();
+                    if btn_state == ButtonState::Pressed {
+                        self.update_focus_at(pos, serial);
+                    }
+                }
                 if let Some(out) = self.output_at(pos) {
                     self.backend.request_redraw_output(&out);
                 } else {
@@ -721,6 +748,46 @@ impl<B: BackendOps + 'static> KansoState<B> {
         None
     }
 
+    /// Synchronize pointer hover focus to whichever surface currently lies under the cursor.
+    pub fn update_pointer_focus(&mut self) {
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        if pointer.is_grabbed() {
+            return;
+        }
+        let pos = pointer.current_location();
+        let under = self.surface_under(pos).map(|h| (h.target, h.surface_loc));
+        if under.is_none() && pointer.current_focus().is_none() {
+            return;
+        }
+        let serial = SERIAL_COUNTER.next_serial();
+        let time = InputTime::now();
+        pointer.motion(
+            self,
+            under,
+            &MotionEvent {
+                location: pos,
+                serial,
+                time,
+            },
+        );
+        pointer.frame(self);
+    }
+
+    /// Schedule a deferred pointer-focus resync on the next idle tick so callers holding
+    /// internal Smithay pointer/grab locks never re-enter `PointerHandle`.
+    pub fn schedule_pointer_focus_update(&mut self) {
+        if self.pointer_focus_dirty {
+            return;
+        }
+        self.pointer_focus_dirty = true;
+        self.handle.insert_idle(|state| {
+            state.pointer_focus_dirty = false;
+            state.update_pointer_focus();
+        });
+    }
+
     fn update_focus_at(&mut self, pos: Point<f64, Logical>, serial: Serial) {
         let Some(pointer) = self.seat.get_pointer() else {
             return;
@@ -732,14 +799,16 @@ impl<B: BackendOps + 'static> KansoState<B> {
             return;
         };
         if let Some(win_id) = hit.window_id {
+            self.on_demand_layer_focus = None;
             self.focus_and_raise_window(win_id, serial);
             return;
         }
         if let Some(layer) = hit.layer_surface {
             if layer.can_receive_keyboard_focus() {
-                if let Some(keyboard) = self.seat.get_keyboard() {
-                    keyboard.set_focus(self, Some(FocusTarget(layer.wl_surface().clone())), serial);
+                if layer.cached_state().keyboard_interactivity == KeyboardInteractivity::OnDemand {
+                    self.on_demand_layer_focus = Some(layer);
                 }
+                self.sync_wm_to_wayland();
             }
             return;
         }
@@ -754,6 +823,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
         if self.is_session_locked() {
             return;
         }
+        self.on_demand_layer_focus = None;
         if let Err(err) = self.wm.focus_window(id) {
             warn!(?err, "failed focusing window");
             return;
@@ -801,6 +871,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
             return;
         }
         let initial_rect = win_state.rect;
+        self.dismiss_active_popup_grab();
         let grab = PointerMoveWindowGrab {
             start_data,
             window_id,
@@ -827,6 +898,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
             return;
         }
         let initial_rect = win_state.rect;
+        self.dismiss_active_popup_grab();
         if let Some(managed) = self.windows.get(&window_id) {
             managed.toplevel.with_pending_state(|s| {
                 s.states.set(xdg_toplevel::State::Resizing);
@@ -882,30 +954,39 @@ impl<B: BackendOps + 'static> VirtualKeyboardHandler for KansoState<B> {
                 let grab_client = self.seat.input_method().keyboard_grab_client();
                 let from_grabbing_ime = grab_client.is_some() && grab_client == device.client();
 
+                // Forward keys from the grabbing IME's own virtual keyboard directly to the
+                // focused client bypassing the grab AND without registering `device.source()`
+                // in `key_sources` (otherwise releasing the physical key while the IME virtual
+                // key is held swallows the physical release and triggers infinite auto-repeat).
+                if from_grabbing_ime {
+                    keyboard
+                        .input_forward_bypassing_grab(self, keycode, key_state, serial, time, true);
+                    return;
+                }
+
                 let Some((filter_result, mods_changed)) = keyboard.input_intercept(
                     device.source(),
                     self,
                     keycode,
                     key_state,
                     |data, mods, handle| {
-                        if from_grabbing_ime {
-                            FilterResult::Forward
-                        } else {
-                            data.handle_key_filter(keycode, key_state, mods, &handle, false)
-                        }
+                        data.handle_key_filter(keycode, key_state, mods, &handle, false)
                     },
                 ) else {
                     return;
                 };
 
                 if let FilterResult::Intercept(actions) = filter_result {
+                    if mods_changed {
+                        keyboard.advertise_modifier_state(self);
+                    }
                     self.execute_keybind_actions(actions);
                     return;
                 }
 
                 // Always bypass `zwp_input_method_keyboard_grab_v2` for virtual keyboard
-                // events when an IME grab is active so fcitx5/wtype/dictation never loop.
-                if self.seat.input_method().keyboard_grabbed() || from_grabbing_ime {
+                // events when an IME grab is active so wtype/dictation never loop.
+                if self.seat.input_method().keyboard_grabbed() {
                     keyboard
                         .input_forward_bypassing_grab(self, keycode, key_state, serial, time, true);
                 } else {
@@ -913,12 +994,14 @@ impl<B: BackendOps + 'static> VirtualKeyboardHandler for KansoState<B> {
                 }
             }
             InputEvent::Special(VirtualKeyboardSpecialEvent::Modifiers {
+                device,
                 mods_depressed,
                 mods_latched,
                 mods_locked,
                 group,
-                ..
             }) => {
+                let owner = KeymapOwner::from_virtual_device(&device);
+                self.activate_virtual_keymap(owner, device.keymap());
                 if let Some(keyboard) = self.seat.get_keyboard() {
                     keyboard.with_xkb_state(self, |mut ctx| {
                         ctx.set_modifier_mask(mods_depressed, mods_latched, mods_locked, group)
@@ -979,6 +1062,10 @@ impl<B: BackendOps + 'static> PointerGrab<KansoState<B>> for PointerMoveWindowGr
         _focus: Option<(FocusTarget, Point<f64, Logical>)>,
         event: &MotionEvent,
     ) {
+        if !data.windows.contains_key(&self.window_id) {
+            handle.unset_grab(self, data, event.serial, event.time, true);
+            return;
+        }
         handle.motion(data, None, event);
         let delta = event.location - self.start_data.location;
         let new_rect = LogicalRect::new(
@@ -1112,7 +1199,13 @@ impl<B: BackendOps + 'static> PointerGrab<KansoState<B>> for PointerMoveWindowGr
         &self.start_data
     }
 
-    fn unset(&mut self, _data: &mut KansoState<B>) {}
+    fn unset(&mut self, data: &mut KansoState<B>) {
+        data.schedule_pointer_focus_update();
+    }
+}
+
+fn clamp_dim(val: f64, min: f64, max: Option<f64>) -> f64 {
+    max.map_or_else(|| val.max(min), |m| val.clamp(min, m))
 }
 
 /// Interactive pointer resize grab updating `StackingManager::resize_window`.
@@ -1131,10 +1224,29 @@ impl<B: BackendOps + 'static> PointerGrab<KansoState<B>> for PointerResizeWindow
         _focus: Option<(FocusTarget, Point<f64, Logical>)>,
         event: &MotionEvent,
     ) {
+        if !data.windows.contains_key(&self.window_id) {
+            handle.unset_grab(self, data, event.serial, event.time, true);
+            return;
+        }
         handle.motion(data, None, event);
         let delta = event.location - self.start_data.location;
-        let min_w = 120.0;
-        let min_h = 80.0;
+        let (min_w, min_h, max_w, max_h) = data
+            .windows
+            .get(&self.window_id)
+            .map(|managed| {
+                with_states(managed.toplevel.wl_surface(), |states| {
+                    let mut cached_guard = states.cached_state.get::<SurfaceCachedState>();
+                    let cached = cached_guard.current();
+                    let min_w = f64::from(cached.min_size.w).max(120.0);
+                    let min_h = f64::from(cached.min_size.h).max(80.0);
+                    let max_w =
+                        (cached.max_size.w > 0).then(|| f64::from(cached.max_size.w).max(min_w));
+                    let max_h =
+                        (cached.max_size.h > 0).then(|| f64::from(cached.max_size.h).max(min_h));
+                    (min_w, min_h, max_w, max_h)
+                })
+            })
+            .unwrap_or((120.0, 80.0, None, None));
 
         let mut x = self.initial_rect.x;
         let mut y = self.initial_rect.y;
@@ -1167,17 +1279,17 @@ impl<B: BackendOps + 'static> PointerGrab<KansoState<B>> for PointerResizeWindow
         );
 
         if resize_right {
-            w = (self.initial_rect.width + delta.x).max(min_w);
+            w = clamp_dim(self.initial_rect.width + delta.x, min_w, max_w);
         } else if resize_left {
-            let new_w = (self.initial_rect.width - delta.x).max(min_w);
+            let new_w = clamp_dim(self.initial_rect.width - delta.x, min_w, max_w);
             x = self.initial_rect.right() - new_w;
             w = new_w;
         }
 
         if resize_bottom {
-            h = (self.initial_rect.height + delta.y).max(min_h);
+            h = clamp_dim(self.initial_rect.height + delta.y, min_h, max_h);
         } else if resize_top {
-            let new_h = (self.initial_rect.height - delta.y).max(min_h);
+            let new_h = clamp_dim(self.initial_rect.height - delta.y, min_h, max_h);
             y = self.initial_rect.bottom() - new_h;
             h = new_h;
         }
@@ -1310,6 +1422,7 @@ impl<B: BackendOps + 'static> PointerGrab<KansoState<B>> for PointerResizeWindow
             });
             managed.toplevel.send_pending_configure();
         }
+        data.schedule_pointer_focus_update();
     }
 }
 
@@ -1344,7 +1457,79 @@ fn bounding_rect_for_outputs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
+
     use kanso_core::LogicalRect;
+    use smithay::backend::renderer::pixman::PixmanRenderer;
+    use smithay::input::keyboard::{
+        GrabStartData as KeyboardGrabStartData, KeyboardGrab, KeyboardInnerHandle,
+    };
+    use smithay::reexports::calloop::EventLoop;
+    use smithay::reexports::wayland_server::Display;
+
+    use crate::compositor::backend::headless::HeadlessBackend;
+    use crate::compositor::render::CursorCache;
+
+    struct TestImeGrab {
+        start_data: KeyboardGrabStartData<KansoState<HeadlessBackend>>,
+        events: Arc<Mutex<Vec<(u32, KeyState)>>>,
+    }
+
+    impl KeyboardGrab<KansoState<HeadlessBackend>> for TestImeGrab {
+        fn input(
+            &mut self,
+            _data: &mut KansoState<HeadlessBackend>,
+            _handle: &mut KeyboardInnerHandle<'_, KansoState<HeadlessBackend>>,
+            keycode: Keycode,
+            state: KeyState,
+            _modifiers: Option<ModifiersState>,
+            _serial: Serial,
+            _time: InputTime,
+        ) {
+            if let Ok(mut log) = self.events.lock() {
+                log.push((keycode.raw(), state));
+            }
+        }
+
+        fn set_focus(
+            &mut self,
+            data: &mut KansoState<HeadlessBackend>,
+            handle: &mut KeyboardInnerHandle<'_, KansoState<HeadlessBackend>>,
+            focus: Option<FocusTarget>,
+            serial: Serial,
+        ) {
+            handle.set_focus(data, focus, serial);
+        }
+
+        fn start_data(&self) -> &KeyboardGrabStartData<KansoState<HeadlessBackend>> {
+            &self.start_data
+        }
+
+        fn unset(&mut self, _data: &mut KansoState<HeadlessBackend>) {}
+    }
+
+    fn init_test_state() -> Result<KansoState<HeadlessBackend>, String> {
+        let event_loop: EventLoop<'static, KansoState<HeadlessBackend>> =
+            EventLoop::try_new().map_err(|e| e.to_string())?;
+        let display: Display<KansoState<HeadlessBackend>> =
+            Display::new().map_err(|e| e.to_string())?;
+        let config = kanso_config::load_from_str("", std::path::Path::new("test.toml"))
+            .map_err(|errs| format!("{errs:?}"))?;
+        let renderer = PixmanRenderer::new().map_err(|e| e.to_string())?;
+        let cursor_cache = CursorCache::new("default", 24);
+        KansoState::init(
+            display,
+            event_loop.handle(),
+            HeadlessBackend {
+                renderer,
+                cursor_cache,
+            },
+            config,
+            None,
+            false,
+            false,
+        )
+    }
 
     #[test]
     fn bounding_rect_for_outputs_spans_multiple_monitors() {
@@ -1358,5 +1543,83 @@ mod tests {
             bounding_rect_for_outputs(&dual),
             Some((Point::from((0, -108)), Size::from((3456, 1080))))
         );
+    }
+
+    #[test]
+    fn physical_release_not_swallowed_when_ime_forwards_bypassing_grab() -> Result<(), String> {
+        let mut state = init_test_state()?;
+        let kb = state
+            .seat
+            .get_keyboard()
+            .ok_or_else(|| "missing seat keyboard".to_string())?;
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let grab = TestImeGrab {
+            start_data: KeyboardGrabStartData { focus: None },
+            events: Arc::clone(&events),
+        };
+        kb.set_grab(&mut state, grab, SERIAL_COUNTER.next_serial());
+
+        let code_a = Keycode::new(38);
+        state.handle_physical_key(
+            code_a,
+            KeyState::Pressed,
+            SERIAL_COUNTER.next_serial(),
+            InputTime::from_millis(10),
+        );
+        assert!(kb.pressed_keys().contains(&code_a));
+        {
+            let recorded = events.lock().map_err(|e| e.to_string())?;
+            assert_eq!(*recorded, vec![(38, KeyState::Pressed)]);
+        }
+
+        // Emulate the grabbing IME forwarding the same key through its virtual keyboard via
+        // `input_forward_bypassing_grab`: must neither loop back into the grab nor add a
+        // second key source that swallows the subsequent physical release.
+        kb.input_forward_bypassing_grab(
+            &mut state,
+            code_a,
+            KeyState::Pressed,
+            SERIAL_COUNTER.next_serial(),
+            InputTime::from_millis(15),
+            true,
+        );
+        {
+            let recorded = events.lock().map_err(|e| e.to_string())?;
+            assert_eq!(*recorded, vec![(38, KeyState::Pressed)]);
+        }
+
+        state.handle_physical_key(
+            code_a,
+            KeyState::Released,
+            SERIAL_COUNTER.next_serial(),
+            InputTime::from_millis(20),
+        );
+        assert!(
+            kb.pressed_keys().is_empty(),
+            "physical key must not remain pressed after release"
+        );
+        {
+            let recorded = events.lock().map_err(|e| e.to_string())?;
+            assert_eq!(
+                *recorded,
+                vec![(38, KeyState::Pressed), (38, KeyState::Released)],
+                "physical key release must reach the active IME keyboard grab"
+            );
+        }
+
+        // Also verify VT pause / unplug cleanup clears MAIN source cleanly.
+        let code_s = Keycode::new(39);
+        state.handle_physical_key(
+            code_s,
+            KeyState::Pressed,
+            SERIAL_COUNTER.next_serial(),
+            InputTime::from_millis(30),
+        );
+        assert!(kb.pressed_keys().contains(&code_s));
+        kb.release_source(&mut state, KeyboardSource::MAIN);
+        assert!(kb.pressed_keys().is_empty());
+
+        Ok(())
     }
 }

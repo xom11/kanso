@@ -774,6 +774,66 @@ impl StackingManager {
         self.set_interactive_rect(id, new_rect, false)
     }
 
+    /// Shifts a floating window by `(dx, dy)` without altering maximized, fullscreen, or snapped state.
+    pub fn shift_floating_window(
+        &mut self,
+        id: WindowId,
+        dx: f64,
+        dy: f64,
+    ) -> Result<bool, CoreError> {
+        let Some(w) = self.windows.get_mut(&id) else {
+            return Err(CoreError::WindowNotFound(id));
+        };
+        if w.maximized || w.fullscreen || w.snapped.is_some() {
+            return Ok(false);
+        }
+        let next_x = if dx.is_finite() {
+            w.rect.x + dx
+        } else {
+            w.rect.x
+        };
+        let next_y = if dy.is_finite() {
+            w.rect.y + dy
+        } else {
+            w.rect.y
+        };
+        if (next_x - w.rect.x).abs() <= f64::EPSILON && (next_y - w.rect.y).abs() <= f64::EPSILON {
+            return Ok(false);
+        }
+        w.rect.x = next_x;
+        w.rect.y = next_y;
+        Ok(true)
+    }
+
+    /// Syncs a client-initiated size change onto a floating window without marking it WM-sized.
+    pub fn sync_client_size(
+        &mut self,
+        id: WindowId,
+        width: f64,
+        height: f64,
+    ) -> Result<bool, CoreError> {
+        let Some(w) = self.windows.get_mut(&id) else {
+            return Err(CoreError::WindowNotFound(id));
+        };
+        if w.has_wm_size
+            || w.maximized
+            || w.fullscreen
+            || w.snapped.is_some()
+            || !width.is_finite()
+            || !height.is_finite()
+            || width < 1.0
+            || height < 1.0
+        {
+            return Ok(false);
+        }
+        if (w.rect.width - width).abs() <= 0.5 && (w.rect.height - height).abs() <= 0.5 {
+            return Ok(false);
+        }
+        w.rect.width = width;
+        w.rect.height = height;
+        Ok(true)
+    }
+
     /// Updates window geometry after an interactive resize (no-op if fullscreen).
     pub fn resize_window(&mut self, id: WindowId, new_rect: LogicalRect) -> Result<(), CoreError> {
         self.set_interactive_rect(id, new_rect, true)
@@ -1796,5 +1856,48 @@ mod tests {
         wm.resize_window(resized, LogicalRect::new(0.0, 0.0, 700.0, 500.0))
             .unwrap();
         assert!(wm.window(resized).unwrap().has_wm_size);
+    }
+
+    #[test]
+    fn shift_floating_window_and_sync_client_size_preserve_wm_managed_states() {
+        let mut wm = StackingManager::default();
+        let float_id = wm.add_window(
+            "float",
+            "Floating",
+            LogicalRect::new(100.0, 100.0, 600.0, 400.0),
+            out("eDP-1"),
+            wa(),
+        );
+        let maxed_id = wm.add_window(
+            "max",
+            "Maximized",
+            LogicalRect::new(50.0, 50.0, 500.0, 300.0),
+            out("eDP-1"),
+            wa(),
+        );
+        wm.toggle_maximize(maxed_id, wa(), out("eDP-1")).unwrap();
+
+        assert_eq!(wm.shift_floating_window(float_id, 0.0, 0.0), Ok(false));
+        assert_eq!(wm.shift_floating_window(float_id, -15.0, 20.0), Ok(true));
+        let f_st = wm.window(float_id).unwrap();
+        assert_eq!(f_st.rect.x, 85.0);
+        assert_eq!(f_st.rect.y, 120.0);
+        assert!(!f_st.has_wm_size);
+
+        assert_eq!(wm.shift_floating_window(maxed_id, 30.0, 30.0), Ok(false));
+        assert!(wm.window(maxed_id).unwrap().maximized);
+        assert_eq!(wm.window(maxed_id).unwrap().rect, wa());
+
+        assert_eq!(wm.sync_client_size(float_id, 600.2, 400.3), Ok(false));
+        assert_eq!(wm.sync_client_size(float_id, 720.0, 480.0), Ok(true));
+        let f_st = wm.window(float_id).unwrap();
+        assert_eq!(f_st.rect.width, 720.0);
+        assert_eq!(f_st.rect.height, 480.0);
+        assert!(!f_st.has_wm_size);
+
+        assert_eq!(wm.sync_client_size(maxed_id, 500.0, 300.0), Ok(false));
+        wm.resize_window(float_id, LogicalRect::new(85.0, 120.0, 720.0, 480.0))
+            .unwrap();
+        assert_eq!(wm.sync_client_size(float_id, 800.0, 600.0), Ok(false));
     }
 }

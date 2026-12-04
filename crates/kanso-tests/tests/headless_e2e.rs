@@ -7,7 +7,7 @@ use std::env;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::os::unix::io::AsFd;
+use std::os::unix::io::{AsFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -32,7 +32,18 @@ use wayland_protocols::ext::session_lock::v1::client::{
 use wayland_protocols::wp::security_context::v1::client::{
     wp_security_context_manager_v1, wp_security_context_v1,
 };
-use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+use wayland_protocols::wp::text_input::zv3::client::{
+    zwp_text_input_manager_v3, zwp_text_input_v3,
+};
+use wayland_protocols::xdg::shell::client::{
+    xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
+};
+use wayland_protocols_misc::zwp_input_method_v2::client::{
+    zwp_input_method_keyboard_grab_v2, zwp_input_method_manager_v2, zwp_input_method_v2,
+};
+use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
+    zwp_virtual_keyboard_manager_v1, zwp_virtual_keyboard_v1,
+};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_frame_v1, zwlr_screencopy_manager_v1,
@@ -2703,6 +2714,612 @@ fn headless_session_lock_rejects_sensitive_ipc_screencopy_and_suppresses_events(
     drop(lock_conn);
     drop(events);
     drop(ipc);
+
+    let status = compositor.quit_and_wait()?;
+    assert!(status.success(), "expected clean exit 0, got {status}");
+    Ok(())
+}
+
+struct ImeAppSurface {
+    wl_surface: wl_surface::WlSurface,
+    xdg_surface: xdg_surface::XdgSurface,
+    _toplevel: Option<xdg_toplevel::XdgToplevel>,
+    configured: bool,
+    buffer_storage: Option<(File, wl_shm_pool::WlShmPool, wl_buffer::WlBuffer)>,
+}
+
+struct ImeAppClient {
+    compositor: Option<wl_compositor::WlCompositor>,
+    shm: Option<wl_shm::WlShm>,
+    wm_base: Option<xdg_wm_base::XdgWmBase>,
+    seat: Option<wl_seat::WlSeat>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    text_input_mgr: Option<zwp_text_input_manager_v3::ZwpTextInputManagerV3>,
+    text_input: Option<zwp_text_input_v3::ZwpTextInputV3>,
+    surfaces: Vec<ImeAppSurface>,
+    popup: Option<xdg_popup::XdgPopup>,
+    positioner: Option<xdg_positioner::XdgPositioner>,
+    keyboard_enters: Vec<(ObjectId, u32)>,
+    received_keys: Vec<(u32, u32)>,
+    ti_enters: Vec<ObjectId>,
+    ti_leaves: Vec<ObjectId>,
+    popup_done_count: usize,
+}
+
+impl ImeAppClient {
+    fn new() -> Self {
+        Self {
+            compositor: None,
+            shm: None,
+            wm_base: None,
+            seat: None,
+            keyboard: None,
+            text_input_mgr: None,
+            text_input: None,
+            surfaces: Vec::new(),
+            popup: None,
+            positioner: None,
+            keyboard_enters: Vec::new(),
+            received_keys: Vec::new(),
+            ti_enters: Vec::new(),
+            ti_leaves: Vec::new(),
+            popup_done_count: 0,
+        }
+    }
+
+    fn spawn_toplevel(&mut self, qh: &QueueHandle<Self>, title: &str) -> Result<usize> {
+        let comp = self
+            .compositor
+            .as_ref()
+            .context("missing wl_compositor")?
+            .clone();
+        let wm_base = self
+            .wm_base
+            .as_ref()
+            .context("missing xdg_wm_base")?
+            .clone();
+        let idx = self.surfaces.len();
+        let wl_surface = comp.create_surface(qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&wl_surface, qh, idx);
+        let toplevel = xdg_surface.get_toplevel(qh, ());
+        toplevel.set_app_id("org.kanso.ime-e2e".to_string());
+        toplevel.set_title(title.to_string());
+        wl_surface.commit();
+        self.surfaces.push(ImeAppSurface {
+            wl_surface,
+            xdg_surface,
+            _toplevel: Some(toplevel),
+            configured: false,
+            buffer_storage: None,
+        });
+        Ok(idx)
+    }
+
+    fn spawn_grabbed_popup(
+        &mut self,
+        qh: &QueueHandle<Self>,
+        parent_idx: usize,
+        enter_serial: u32,
+    ) -> Result<usize> {
+        let comp = self
+            .compositor
+            .as_ref()
+            .context("missing wl_compositor")?
+            .clone();
+        let wm_base = self
+            .wm_base
+            .as_ref()
+            .context("missing xdg_wm_base")?
+            .clone();
+        let seat = self.seat.as_ref().context("missing wl_seat")?.clone();
+        let parent_xdg = self.surfaces[parent_idx].xdg_surface.clone();
+
+        let positioner = wm_base.create_positioner(qh, ());
+        positioner.set_size(120, 60);
+        positioner.set_anchor_rect(10, 10, 80, 30);
+
+        let idx = self.surfaces.len();
+        let wl_surface = comp.create_surface(qh, ());
+        let xdg_surface = wm_base.get_xdg_surface(&wl_surface, qh, idx);
+        let popup = xdg_surface.get_popup(Some(&parent_xdg), &positioner, qh, ());
+        popup.grab(&seat, enter_serial);
+        wl_surface.commit();
+
+        self.positioner = Some(positioner);
+        self.popup = Some(popup);
+        self.surfaces.push(ImeAppSurface {
+            wl_surface,
+            xdg_surface,
+            _toplevel: None,
+            configured: false,
+            buffer_storage: None,
+        });
+        Ok(idx)
+    }
+
+    fn commit_configured_buffers(&mut self, qh: &QueueHandle<Self>) -> Result<()> {
+        let shm = self.shm.as_ref().context("missing wl_shm")?.clone();
+        for surf in &mut self.surfaces {
+            if surf.configured && surf.buffer_storage.is_none() {
+                let buf = create_1x1_argb_buffer(&shm, qh);
+                surf.wl_surface.attach(Some(&buf.2), 0, 0);
+                surf.wl_surface.damage_buffer(0, 0, 1, 1);
+                surf.wl_surface.commit();
+                surf.buffer_storage = Some(buf);
+            }
+        }
+        Ok(())
+    }
+}
+
+delegate_noop!(ImeAppClient: ignore wl_compositor::WlCompositor);
+delegate_noop!(ImeAppClient: ignore wl_surface::WlSurface);
+delegate_noop!(ImeAppClient: ignore wl_shm::WlShm);
+delegate_noop!(ImeAppClient: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(ImeAppClient: ignore wl_buffer::WlBuffer);
+delegate_noop!(ImeAppClient: ignore xdg_toplevel::XdgToplevel);
+delegate_noop!(ImeAppClient: ignore xdg_positioner::XdgPositioner);
+delegate_noop!(ImeAppClient: ignore zwp_text_input_manager_v3::ZwpTextInputManagerV3);
+
+impl Dispatch<wl_registry::WlRegistry, ()> for ImeAppClient {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match interface.as_str() {
+                "wl_compositor" => {
+                    state.compositor = Some(registry.bind(name, version.min(5), qh, ()));
+                }
+                "wl_shm" => {
+                    state.shm = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "xdg_wm_base" => {
+                    state.wm_base = Some(registry.bind(name, version.min(4), qh, ()));
+                }
+                "wl_seat" if state.seat.is_none() => {
+                    state.seat = Some(registry.bind(name, version.min(7), qh, ()));
+                }
+                "zwp_text_input_manager_v3" => {
+                    state.text_input_mgr = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<xdg_wm_base::XdgWmBase, ()> for ImeAppClient {
+    fn event(
+        _: &mut Self,
+        wm_base: &xdg_wm_base::XdgWmBase,
+        event: xdg_wm_base::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            wm_base.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<xdg_surface::XdgSurface, usize> for ImeAppClient {
+    fn event(
+        state: &mut Self,
+        xdg_surface: &xdg_surface::XdgSurface,
+        event: xdg_surface::Event,
+        idx: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            xdg_surface.ack_configure(serial);
+            if let Some(surf) = state.surfaces.get_mut(*idx) {
+                surf.configured = true;
+            }
+        }
+    }
+}
+
+impl Dispatch<xdg_popup::XdgPopup, ()> for ImeAppClient {
+    fn event(
+        state: &mut Self,
+        _: &xdg_popup::XdgPopup,
+        event: xdg_popup::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if matches!(event, xdg_popup::Event::PopupDone) {
+            state.popup_done_count += 1;
+        }
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for ImeAppClient {
+    fn event(
+        state: &mut Self,
+        seat: &wl_seat::WlSeat,
+        event: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(caps),
+        } = event
+        {
+            if caps.contains(wl_seat::Capability::Keyboard) && state.keyboard.is_none() {
+                state.keyboard = Some(seat.get_keyboard(qh, ()));
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for ImeAppClient {
+    fn event(
+        state: &mut Self,
+        _: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_keyboard::Event::Enter {
+                serial, surface, ..
+            } => {
+                state.keyboard_enters.push((surface.id(), serial));
+            }
+            wl_keyboard::Event::Key {
+                key,
+                state: WEnum::Value(ks),
+                ..
+            } => {
+                state.received_keys.push((key, ks as u32));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for ImeAppClient {
+    fn event(
+        state: &mut Self,
+        _: &zwp_text_input_v3::ZwpTextInputV3,
+        event: zwp_text_input_v3::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_text_input_v3::Event::Enter { surface } => {
+                state.ti_enters.push(surface.id());
+            }
+            zwp_text_input_v3::Event::Leave { surface } => {
+                state.ti_leaves.push(surface.id());
+            }
+            _ => {}
+        }
+    }
+}
+
+struct ImeMethodClient {
+    seat: Option<wl_seat::WlSeat>,
+    im_mgr: Option<zwp_input_method_manager_v2::ZwpInputMethodManagerV2>,
+    vk_mgr: Option<zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1>,
+    input_method: Option<zwp_input_method_v2::ZwpInputMethodV2>,
+    grab: Option<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2>,
+    vk: Option<zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1>,
+    activated_pending: bool,
+    active_count: usize,
+    grab_keymap: Option<(u32, OwnedFd, u32)>,
+    grab_keys: Vec<(u32, u32)>,
+}
+
+impl ImeMethodClient {
+    fn new() -> Self {
+        Self {
+            seat: None,
+            im_mgr: None,
+            vk_mgr: None,
+            input_method: None,
+            grab: None,
+            vk: None,
+            activated_pending: false,
+            active_count: 0,
+            grab_keymap: None,
+            grab_keys: Vec::new(),
+        }
+    }
+}
+
+delegate_noop!(ImeMethodClient: ignore wl_seat::WlSeat);
+delegate_noop!(ImeMethodClient: ignore zwp_input_method_manager_v2::ZwpInputMethodManagerV2);
+delegate_noop!(ImeMethodClient: ignore zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1);
+delegate_noop!(ImeMethodClient: ignore zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1);
+
+impl Dispatch<wl_registry::WlRegistry, ()> for ImeMethodClient {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match interface.as_str() {
+                "wl_seat" if state.seat.is_none() => {
+                    state.seat = Some(registry.bind(name, version.min(7), qh, ()));
+                }
+                "zwp_input_method_manager_v2" => {
+                    state.im_mgr = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "zwp_virtual_keyboard_manager_v1" => {
+                    state.vk_mgr = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<zwp_input_method_v2::ZwpInputMethodV2, ()> for ImeMethodClient {
+    fn event(
+        state: &mut Self,
+        _: &zwp_input_method_v2::ZwpInputMethodV2,
+        event: zwp_input_method_v2::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_input_method_v2::Event::Activate => {
+                state.activated_pending = true;
+            }
+            zwp_input_method_v2::Event::Done => {
+                if state.activated_pending {
+                    state.active_count += 1;
+                    state.activated_pending = false;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2, ()>
+    for ImeMethodClient
+{
+    fn event(
+        state: &mut Self,
+        _: &zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2,
+        event: zwp_input_method_keyboard_grab_v2::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_input_method_keyboard_grab_v2::Event::Keymap { format, fd, size } => {
+                state.grab_keymap = Some((u32::from(format), fd, size));
+            }
+            zwp_input_method_keyboard_grab_v2::Event::Key { key, state: ks, .. } => {
+                state.grab_keys.push((key, u32::from(ks)));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn pump_ime_and_app_until<F>(
+    app_eq: &mut EventQueue<ImeAppClient>,
+    app: &mut ImeAppClient,
+    app_qh: &QueueHandle<ImeAppClient>,
+    ime_eq: &mut EventQueue<ImeMethodClient>,
+    ime: &mut ImeMethodClient,
+    label: &str,
+    mut cond: F,
+) -> Result<()>
+where
+    F: FnMut(&ImeAppClient, &ImeMethodClient) -> bool,
+{
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        app_eq.roundtrip(app)?;
+        app.commit_configured_buffers(app_qh)?;
+        ime_eq.roundtrip(ime)?;
+        if cond(app, ime) {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    bail!("timed out waiting for `{label}`")
+}
+
+#[test]
+fn headless_ime_grab_virtual_keyboard_and_popup_grab_coexist() -> Result<()> {
+    let compositor = HeadlessCompositor::spawn(&minimal_headless_config(0))?;
+
+    let app_conn = compositor.connect_wayland()?;
+    let mut app_eq: EventQueue<ImeAppClient> = app_conn.new_event_queue();
+    let app_qh = app_eq.handle();
+    let _app_reg = app_conn.display().get_registry(&app_qh, ());
+    let mut app = ImeAppClient::new();
+    app_eq.roundtrip(&mut app)?;
+    app_eq.roundtrip(&mut app)?;
+
+    let ti = app
+        .text_input_mgr
+        .as_ref()
+        .context("missing zwp_text_input_manager_v3")?
+        .get_text_input(app.seat.as_ref().context("missing app seat")?, &app_qh, ());
+    app.text_input = Some(ti.clone());
+    app_eq.roundtrip(&mut app)?;
+
+    let ime_conn = compositor.connect_wayland()?;
+    let mut ime_eq: EventQueue<ImeMethodClient> = ime_conn.new_event_queue();
+    let ime_qh = ime_eq.handle();
+    let _ime_reg = ime_conn.display().get_registry(&ime_qh, ());
+    let mut ime = ImeMethodClient::new();
+    ime_eq.roundtrip(&mut ime)?;
+
+    let ime_seat = ime.seat.as_ref().context("missing ime seat")?.clone();
+    let im = ime
+        .im_mgr
+        .as_ref()
+        .context("missing zwp_input_method_manager_v2")?
+        .get_input_method(&ime_seat, &ime_qh, ());
+    ime.input_method = Some(im.clone());
+    let vk = ime
+        .vk_mgr
+        .as_ref()
+        .context("missing zwp_virtual_keyboard_manager_v1")?
+        .create_virtual_keyboard(&ime_seat, &ime_qh, ());
+    ime.vk = Some(vk.clone());
+    ime_eq.roundtrip(&mut ime)?;
+
+    // Map window W1 and wait until both wl_keyboard and zwp_text_input_v3 enter it.
+    let w1_idx = app.spawn_toplevel(&app_qh, "IME App W1")?;
+    let w1_id = app.surfaces[w1_idx].wl_surface.id();
+    pump_ime_and_app_until(
+        &mut app_eq,
+        &mut app,
+        &app_qh,
+        &mut ime_eq,
+        &mut ime,
+        "W1 keyboard and text_input enter",
+        |a, _| a.keyboard_enters.iter().any(|(id, _)| *id == w1_id) && a.ti_enters.contains(&w1_id),
+    )?;
+
+    let enter_serial = app
+        .keyboard_enters
+        .iter()
+        .rev()
+        .find(|(id, _)| *id == w1_id)
+        .map(|(_, s)| *s)
+        .context("missing W1 keyboard enter serial")?;
+
+    // Enable text-input-v3 so compositor activates the input method, then grab keyboard.
+    ti.enable();
+    ti.commit();
+    pump_ime_and_app_until(
+        &mut app_eq,
+        &mut app,
+        &app_qh,
+        &mut ime_eq,
+        &mut ime,
+        "input method activation",
+        |_, i| i.active_count >= 1,
+    )?;
+
+    ime.grab = Some(im.grab_keyboard(&ime_qh, ()));
+    pump_ime_and_app_until(
+        &mut app_eq,
+        &mut app,
+        &app_qh,
+        &mut ime_eq,
+        &mut ime,
+        "IME grab keymap",
+        |_, i| i.grab_keymap.is_some(),
+    )?;
+
+    let (km_format, km_fd, km_size) = ime.grab_keymap.take().context("missing IME grab keymap")?;
+    vk.keymap(km_format, km_fd.as_fd(), km_size);
+    vk.key(10, 30, 1);
+    vk.key(20, 30, 0);
+
+    pump_ime_and_app_until(
+        &mut app_eq,
+        &mut app,
+        &app_qh,
+        &mut ime_eq,
+        &mut ime,
+        "virtual keyboard bypasses IME grab cleanly",
+        |a, _| a.received_keys.len() >= 2,
+    )?;
+    assert_eq!(app.received_keys, vec![(30, 1), (30, 0)]);
+    assert!(
+        ime.grab_keys.is_empty(),
+        "grabbing IME virtual keyboard must bypass IME keyboard grab, got {:?}",
+        ime.grab_keys
+    );
+
+    // Open a grabbed xdg_popup on W1 while the IME keyboard grab is active.
+    let popup_idx = app.spawn_grabbed_popup(&app_qh, w1_idx, enter_serial)?;
+    pump_ime_and_app_until(
+        &mut app_eq,
+        &mut app,
+        &app_qh,
+        &mut ime_eq,
+        &mut ime,
+        "popup configured while IME grab active",
+        |a, _| a.surfaces[popup_idx].buffer_storage.is_some(),
+    )?;
+    assert_eq!(
+        app.popup_done_count, 0,
+        "grabbed popup must stay open while IME grab is active"
+    );
+
+    // Virtual key input from IME continues reaching focused client with IME grab un-clobbered.
+    vk.key(30, 31, 1);
+    vk.key(40, 31, 0);
+    pump_ime_and_app_until(
+        &mut app_eq,
+        &mut app,
+        &app_qh,
+        &mut ime_eq,
+        &mut ime,
+        "virtual key roundtrip during active popup grab",
+        |a, _| a.received_keys.len() >= 4,
+    )?;
+    assert_eq!(app.received_keys, vec![(30, 1), (30, 0), (31, 1), (31, 0)]);
+    assert!(ime.grab_keys.is_empty());
+
+    // Opening a second toplevel shifts focus from W1 and must dismiss the grabbed popup.
+    let w2_idx = app.spawn_toplevel(&app_qh, "IME App W2")?;
+    let w2_id = app.surfaces[w2_idx].wl_surface.id();
+    pump_ime_and_app_until(
+        &mut app_eq,
+        &mut app,
+        &app_qh,
+        &mut ime_eq,
+        &mut ime,
+        "focus switch dismisses grabbed popup",
+        |a, _| a.popup_done_count >= 1 && a.keyboard_enters.iter().any(|(id, _)| *id == w2_id),
+    )?;
+
+    if let Some(popup) = app.popup.take() {
+        popup.destroy();
+    }
+    if let Some(grab) = ime.grab.take() {
+        grab.release();
+    }
+    if let Some(im_obj) = ime.input_method.take() {
+        im_obj.destroy();
+    }
+    if let Some(vk_obj) = ime.vk.take() {
+        vk_obj.destroy();
+    }
+    drop(ime_eq);
+    drop(ime_conn);
+    drop(app_eq);
+    drop(app_conn);
 
     let status = compositor.quit_and_wait()?;
     assert!(status.success(), "expected clean exit 0, got {status}");

@@ -381,7 +381,8 @@ where
                     .unwrap_or(out_geo.loc)
                     .to_f64()
             });
-        let rel_loc: Point<i32, Physical> = (win_loc - out_geo.loc.to_f64())
+        let geo_loc = win.window.geometry().loc.to_f64();
+        let rel_loc: Point<i32, Physical> = (win_loc - geo_loc - out_geo.loc.to_f64())
             .to_physical(scale)
             .to_i32_round();
         let win_elems: Vec<KansoRenderElements<R>> =

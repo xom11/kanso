@@ -196,6 +196,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
                 spawn_shell(&cmd, &env);
             }
             ActionConfig::Close => {
+                self.on_demand_layer_focus = None;
                 if let Some(id) = self.wm.focused_window() {
                     self.close_window(id);
                 }
@@ -211,11 +212,13 @@ impl<B: BackendOps + 'static> KansoState<B> {
                 }
             }
             ActionConfig::Minimize => {
+                self.on_demand_layer_focus = None;
                 if let Some(id) = self.wm.focused_window() {
                     self.set_window_minimized(id, true);
                 }
             }
             ActionConfig::UnminimizeLast => {
+                self.on_demand_layer_focus = None;
                 let prev_ws = self.wm.active_workspace().get();
                 if self.wm.unminimize_last().is_some() {
                     self.sync_wm_to_wayland();
@@ -237,6 +240,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
                 }
             }
             ActionConfig::MruPingPong => {
+                self.on_demand_layer_focus = None;
                 let prev_ws = self.wm.active_workspace().get();
                 if self.wm.mru_ping_pong().is_some() {
                     self.sync_wm_to_wayland();
@@ -244,6 +248,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
                 }
             }
             ActionConfig::NextWindow => {
+                self.on_demand_layer_focus = None;
                 let prev_ws = self.wm.active_workspace().get();
                 if self.wm.mru_cycle(1).is_some() {
                     self.sync_wm_to_wayland();
@@ -251,6 +256,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
                 }
             }
             ActionConfig::PreviousWindow => {
+                self.on_demand_layer_focus = None;
                 let prev_ws = self.wm.active_workspace().get();
                 if self.wm.mru_cycle(-1).is_some() {
                     self.sync_wm_to_wayland();
@@ -366,6 +372,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
         let Some(ws) = WorkspaceId::new(raw_ws) else {
             return Err(format!("invalid workspace `{raw_ws}` (must be >= 1)"));
         };
+        self.on_demand_layer_focus = None;
         let prev = self.wm.active_workspace().get();
         if let Err(err) = self.wm.switch_workspace(ws) {
             return Err(err.to_string());
@@ -376,6 +383,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
     }
 
     pub fn switch_workspace_relative(&mut self, delta: isize) {
+        self.on_demand_layer_focus = None;
         let prev = self.wm.active_workspace().get();
         let _ = self.wm.switch_workspace_relative(delta);
         self.sync_wm_to_wayland();
@@ -391,6 +399,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
         let Some(ws) = WorkspaceId::new(raw_ws) else {
             return Err(format!("invalid workspace `{raw_ws}` (must be >= 1)"));
         };
+        self.on_demand_layer_focus = None;
         let prev = self.wm.active_workspace().get();
         if let Err(err) = self.wm.send_to_workspace(id, ws, follow) {
             return Err(err.to_string());

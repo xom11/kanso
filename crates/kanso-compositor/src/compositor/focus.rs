@@ -552,13 +552,14 @@ impl<B: BackendOps + 'static> KansoState<B> {
             let Some(win_loc) = self.space.element_location(&win.window) else {
                 continue;
             };
+            let render_loc = win_loc - win.window.geometry().loc;
             if let Some((surf, surf_loc)) = win
                 .window
-                .surface_under(pos - win_loc.to_f64(), WindowSurfaceType::ALL)
+                .surface_under(pos - render_loc.to_f64(), WindowSurfaceType::ALL)
             {
                 return Some(SurfaceHit {
                     target: FocusTarget(surf),
-                    surface_loc: (surf_loc + win_loc).to_f64(),
+                    surface_loc: (surf_loc + render_loc).to_f64(),
                     window_id: Some(id),
                     layer_surface: None,
                 });
