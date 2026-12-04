@@ -260,7 +260,9 @@ pub struct DrmBackend {
     primary_gpu: DrmNode,
     gpus: GpuManager<GbmGlesBackend<GlesRenderer, DrmDeviceFd>>,
     backends: HashMap<DrmNode, DeviceBackendData>,
-    dmabuf_state: Option<(DmabufState, DmabufGlobal)>,
+    dmabuf_state: DmabufState,
+    #[allow(dead_code)]
+    dmabuf_global: Option<DmabufGlobal>,
     syncobj_state: Option<DrmSyncobjState>,
     hardware_cfg: HardwareConfig,
     cursor_cache: CursorCache,
@@ -496,11 +498,7 @@ impl BackendOps for DrmBackend {
 
 impl DmabufHandler for KansoState<DrmBackend> {
     fn dmabuf_state(&mut self) -> &mut DmabufState {
-        if let Some((ref mut state, _)) = self.backend.dmabuf_state {
-            return state;
-        }
-        // Unreachable in normal flow because dmabuf global is created only when `dmabuf_state` is Some.
-        unreachable!("DmabufHandler called without initialized DmabufState")
+        &mut self.backend.dmabuf_state
     }
 
     fn dmabuf_imported(
@@ -532,6 +530,27 @@ impl DrmSyncobjHandler for KansoState<DrmBackend> {
     }
 }
 
+fn split_colon_drm_path_list(raw: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    for (idx, ch) in raw.char_indices() {
+        // Split only on `:` separating path entries (`:` followed by optional whitespace + `/`),
+        // preserving colons inside PCI addresses such as `pci-0000:00:02.0-card`.
+        if ch == ':' && raw[idx + 1..].trim_start().starts_with('/') {
+            let segment = raw[start..idx].trim();
+            if !segment.is_empty() {
+                parts.push(segment);
+            }
+            start = idx + 1;
+        }
+    }
+    let tail = raw[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
 fn expand_configured_drm_paths(entries: &[String]) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     for entry in entries {
@@ -540,14 +559,11 @@ fn expand_configured_drm_paths(entries: &[String]) -> Vec<PathBuf> {
             continue;
         }
         let direct = PathBuf::from(trimmed);
-        if direct.exists() || !trimmed.contains(':') {
+        if direct.exists() {
             paths.push(direct);
         } else {
-            for part in trimmed.split(':') {
-                let p = part.trim();
-                if !p.is_empty() {
-                    paths.push(PathBuf::from(p));
-                }
+            for part in split_colon_drm_path_list(trimmed) {
+                paths.push(PathBuf::from(part));
             }
         }
     }
@@ -635,7 +651,8 @@ pub fn run(
         primary_gpu: primary_gpu_node,
         gpus,
         backends: HashMap::new(),
-        dmabuf_state: None,
+        dmabuf_state: DmabufState::new(),
+        dmabuf_global: None,
         syncobj_state: None,
         hardware_cfg,
         cursor_cache,
@@ -791,33 +808,63 @@ pub fn run(
         }
     }
 
-    if let Ok(mut renderer) = state.backend.gpus.single_renderer(&primary_gpu_node) {
+    let mut effective_primary_gpu = primary_gpu_node;
+    if state
+        .backend
+        .gpus
+        .single_renderer(&effective_primary_gpu)
+        .is_err()
+    {
+        let fallback_node = state
+            .backend
+            .backends
+            .values()
+            .filter_map(|dev| dev.control.render_node())
+            .find(|rn| state.backend.gpus.single_renderer(rn).is_ok());
+        if let Some(rn) = fallback_node {
+            warn!(
+                configured_primary = %primary_gpu_node,
+                fallback = %rn,
+                "configured primary GPU renderer unavailable; falling back to active render node"
+            );
+            effective_primary_gpu = rn;
+            state.backend.primary_gpu = rn;
+        }
+    }
+
+    if let Ok(mut renderer) = state.backend.gpus.single_renderer(&effective_primary_gpu) {
         state.shm_state.update_formats(renderer.shm_formats());
         if let Err(err) = renderer.bind_wl_display(&display_handle) {
             debug!(error = %err, "EGL wl_display bind skipped");
         }
         let dmabuf_formats = renderer.dmabuf_formats();
         if let Ok(default_feedback) =
-            DmabufFeedbackBuilder::new(primary_gpu_node.dev_id(), dmabuf_formats.clone()).build()
+            DmabufFeedbackBuilder::new(effective_primary_gpu.dev_id(), dmabuf_formats.clone())
+                .build()
         {
-            let mut dmabuf_state = DmabufState::new();
-            let global = dmabuf_state
+            let global = state
+                .backend
+                .dmabuf_state
                 .create_global_with_default_feedback::<KansoState<DrmBackend>>(
                     &display_handle,
                     &default_feedback,
                 );
-            state.backend.dmabuf_state = Some((dmabuf_state, global));
+            state.backend.dmabuf_global = Some(global);
         } else {
-            let mut dmabuf_state = DmabufState::new();
-            let global = dmabuf_state
+            let global = state
+                .backend
+                .dmabuf_state
                 .create_global::<KansoState<DrmBackend>>(&display_handle, dmabuf_formats);
-            state.backend.dmabuf_state = Some((dmabuf_state, global));
+            state.backend.dmabuf_global = Some(global);
         }
     }
 
     if state.backend.hardware_cfg.explicit_sync {
+        let effective_primary_card = effective_primary_gpu
+            .node_with_type(NodeType::Primary)
+            .and_then(Result::ok);
         if let Some(primary_card) =
-            primary_card_node.or_else(|| state.backend.backends.keys().next().copied())
+            effective_primary_card.or_else(|| state.backend.backends.keys().next().copied())
         {
             if let Some(dev) = state.backend.backends.get(&primary_card) {
                 let import_fd = dev.control.drm_device().device_fd().clone();
@@ -906,11 +953,15 @@ fn build_active_device_control(
         Err(err) => return Err(Box::new((drm, anyhow!("GbmDevice::new failed: {err}")))),
     };
 
-    let render_node = (|| -> Result<DrmNode, egl::Error> {
+    let render_node = (|| -> Result<Option<DrmNode>, egl::Error> {
         let egl_display = unsafe { EGLDisplay::new(gbm.clone())? };
         let egl_device = EGLDevice::device_for_display(&egl_display)?;
         if egl_device.is_software() {
-            return Ok(backend.primary_gpu);
+            if is_primary_gpu_node(backend.primary_gpu, node) {
+                backend.gpus.as_mut().add_node(node, gbm.clone())?;
+                return Ok(Some(node));
+            }
+            return Ok(None);
         }
         let r_node = egl_device
             .try_get_render_node()
@@ -918,9 +969,10 @@ fn build_active_device_control(
             .flatten()
             .unwrap_or(node);
         backend.gpus.as_mut().add_node(r_node, gbm.clone())?;
-        Ok(r_node)
+        Ok(Some(r_node))
     })()
-    .ok();
+    .ok()
+    .flatten();
 
     let allocator = if render_node.is_some() {
         GbmAllocator::new(
@@ -1112,6 +1164,13 @@ impl KansoState<DrmBackend> {
                     connector,
                     crtc: Some(crtc),
                 } => {
+                    if connector.interface() == connector::Interface::Writeback {
+                        debug!(
+                            interface_id = connector.interface_id(),
+                            "ignoring DRM Writeback connector"
+                        );
+                        continue;
+                    }
                     self.drm_connector_connected(node, connector, crtc);
                     hotplugged = true;
                 }
@@ -1169,6 +1228,13 @@ impl KansoState<DrmBackend> {
         connector: connector::Info,
         crtc: crtc::Handle,
     ) {
+        if connector.interface() == connector::Interface::Writeback {
+            debug!(
+                interface_id = connector.interface_id(),
+                "ignoring DRM Writeback connector"
+            );
+            return;
+        }
         let output_name = format!(
             "{}-{}",
             connector.interface().as_str(),
@@ -1394,7 +1460,7 @@ impl KansoState<DrmBackend> {
         let output = surface.output.clone();
         let Some(frame_duration) = output
             .current_mode()
-            .map(|m| Duration::from_secs_f64(1_000.0 / m.refresh as f64))
+            .map(|m| Duration::from_secs_f64(1_000.0 / m.refresh.max(1) as f64))
         else {
             surface.redraw_state.mark_idle();
             return;
@@ -1879,5 +1945,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn expand_configured_drm_paths_preserves_pci_colons_and_splits_path_lists() {
+        let by_path = "/dev/dri/by-path/pci-0000:00:02.0-card".to_string();
+        assert_eq!(
+            expand_configured_drm_paths(std::slice::from_ref(&by_path)),
+            vec![PathBuf::from(&by_path)]
+        );
+
+        let colon_list = "/dev/dri/intel-card:/dev/dri/nvidia-card".to_string();
+        assert_eq!(
+            expand_configured_drm_paths(&[colon_list]),
+            vec![
+                PathBuf::from("/dev/dri/intel-card"),
+                PathBuf::from("/dev/dri/nvidia-card"),
+            ]
+        );
+
+        let mixed =
+            "/dev/dri/by-path/pci-0000:00:02.0-card : /dev/dri/by-path/pci-0000:01:00.0-card"
+                .to_string();
+        assert_eq!(
+            expand_configured_drm_paths(&[mixed]),
+            vec![
+                PathBuf::from("/dev/dri/by-path/pci-0000:00:02.0-card"),
+                PathBuf::from("/dev/dri/by-path/pci-0000:01:00.0-card"),
+            ]
+        );
     }
 }

@@ -536,6 +536,7 @@ pub struct ValidatedConfig {
     pub launcher_table: Option<LauncherTable>,
     pub launcher_file: Option<PathBuf>,
     pub loaded_files: Vec<PathBuf>,
+    pub watch_aliases: Vec<PathBuf>,
 }
 
 impl ValidatedConfig {
@@ -584,17 +585,18 @@ impl ValidatedConfig {
             .collect()
     }
 
-    /// Return deduplicated paths of all loaded config files and optional external launcher file.
+    /// Return deduplicated paths of all loaded config files, optional external launcher file,
+    /// and pre-canonical symlink aliases.
     pub fn watched_files(&self) -> Vec<PathBuf> {
-        let mut out = Vec::with_capacity(self.loaded_files.len() + 1);
-        for file in &self.loaded_files {
+        let mut out = Vec::with_capacity(self.loaded_files.len() + self.watch_aliases.len() + 1);
+        for file in self
+            .loaded_files
+            .iter()
+            .chain(self.launcher_file.iter())
+            .chain(self.watch_aliases.iter())
+        {
             if !out.contains(file) {
                 out.push(file.clone());
-            }
-        }
-        if let Some(ref launcher) = self.launcher_file {
-            if !out.contains(launcher) {
-                out.push(launcher.clone());
             }
         }
         out

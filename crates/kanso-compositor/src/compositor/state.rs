@@ -311,6 +311,7 @@ pub struct KansoState<B: BackendOps + 'static> {
     pub active_popup_grab: Option<PopupGrabState<B>>,
     pub on_demand_layer_focus: Option<LayerSurface>,
     pub pointer_focus_dirty: bool,
+    pub last_pointer_hover: Option<(ObjectId, Point<f64, Logical>)>,
 }
 
 impl<B: BackendOps + 'static> KansoState<B> {
@@ -577,6 +578,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
             active_popup_grab: None,
             on_demand_layer_focus: None,
             pointer_focus_dirty: false,
+            last_pointer_hover: None,
         })
     }
 
@@ -662,33 +664,83 @@ impl<B: BackendOps + 'static> KansoState<B> {
         match event {
             LogindEvent::PrepareForSleep(true) => {
                 info!("logind PrepareForSleep(true) received");
+                if let Some(ref mut logind) = self.logind {
+                    logind.reset_monitor_backoff();
+                    logind.bump_wake_hook_gen();
+                }
                 self.handle_power_event(PowerEvent::BeforeSleep);
-                let has_locker = self.config.config.idle.lock_cmd.is_some();
-                let already_locked = self.power.is_locked();
+                let waiting_for_locker =
+                    !self.power.is_locked() && self.power.is_lock_child_running();
                 let loop_h = self.handle.clone();
                 if let Some(ref mut logind) = self.logind {
-                    if already_locked || !has_locker {
-                        logind.release_delay_lock(&loop_h);
-                    } else {
+                    if waiting_for_locker {
                         logind.arm_sleep_fallback_timer(&loop_h);
+                    } else {
+                        logind.release_delay_lock(&loop_h);
                     }
                 }
             }
             LogindEvent::PrepareForSleep(false) => {
                 info!("logind PrepareForSleep(false) received");
                 let loop_h = self.handle.clone();
-                if let Some(ref mut logind) = self.logind {
+                let (hook_gen, hook_tx) = if let Some(ref mut logind) = self.logind {
+                    logind.reset_monitor_backoff();
                     logind.cancel_sleep_fallback_timer(&loop_h);
                     logind.acquire_delay_lock();
+                    (logind.bump_wake_hook_gen(), logind.event_sender())
+                } else {
+                    (0, None)
+                };
+
+                let hook_cmd = self
+                    .config
+                    .config
+                    .outputs
+                    .before_wake_hook
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+
+                if let (Some(hook), Some(tx)) = (hook_cmd, hook_tx) {
+                    let env = self.spawn_env();
+                    if let Err(err) = std::thread::Builder::new()
+                        .name("kanso-wake-hook".to_string())
+                        .spawn(move || {
+                            let spurious_wake = run_before_wake_hook(&hook, &env);
+                            let _ = tx.send(LogindEvent::WakeHookCompleted {
+                                gen: hook_gen,
+                                spurious_wake,
+                            });
+                        })
+                    {
+                        warn!(error = %err, "failed spawning before_wake_hook thread; allowing wake");
+                        self.handle_power_event(PowerEvent::Resume {
+                            spurious_wake: false,
+                        });
+                    }
+                } else {
+                    self.handle_power_event(PowerEvent::Resume {
+                        spurious_wake: false,
+                    });
                 }
-                let spurious_wake =
-                    if let Some(ref hook) = self.config.config.outputs.before_wake_hook {
-                        let env = self.spawn_env();
-                        run_before_wake_hook(hook, &env)
-                    } else {
-                        false
-                    };
-                self.handle_power_event(PowerEvent::Resume { spurious_wake });
+            }
+            LogindEvent::WakeHookCompleted { gen, spurious_wake } => {
+                if self
+                    .logind
+                    .as_ref()
+                    .is_some_and(|l| l.wake_hook_gen() == gen)
+                {
+                    self.handle_power_event(PowerEvent::Resume { spurious_wake });
+                } else {
+                    debug!(gen, "ignoring stale before_wake_hook completion");
+                }
+            }
+            LogindEvent::MonitorExited => {
+                let loop_h = self.handle.clone();
+                if let Some(ref mut logind) = self.logind {
+                    logind.on_monitor_exited(&loop_h);
+                }
             }
         }
     }
@@ -792,8 +844,12 @@ impl<B: BackendOps + 'static> KansoState<B> {
             }
         };
 
+        let prev_ws = self.wm.active_workspace().get();
         let rules = convert_window_rules(&new_cfg.config.window_rule);
-        if let Err(err) = self.wm.set_rules(rules) {
+        if let Err(err) = self
+            .wm
+            .set_workspaces_and_rules(new_cfg.config.general.workspaces, rules)
+        {
             let msg = err.to_string();
             self.ipc.broadcast_event(&Event::ConfigReloaded {
                 ok: false,
@@ -842,16 +898,17 @@ impl<B: BackendOps + 'static> KansoState<B> {
             watcher.sync_watches(&watched);
         }
 
+        let loop_handle = self.handle.clone();
         if let Some(ref mut logind) = self.logind {
             let inhibit = self.power.caffeine() && self.config.config.idle.caffeine_inhibit_logind;
-            logind.sync_caffeine_inhibitor(inhibit);
+            logind.sync_caffeine_inhibitor(&loop_handle, inhibit);
         }
 
         self.recompute_output_layout();
         let idle_cfg = self.config.config.idle.clone();
-        let loop_handle = self.handle.clone();
         self.power.arm_timers(&loop_handle, &idle_cfg);
         self.sync_wm_to_wayland();
+        self.broadcast_workspace_change_if_needed(prev_ws);
 
         info!(path = %path.display(), "reloaded Kanso configuration");
         self.ipc.broadcast_event(&Event::ConfigReloaded {
@@ -1181,10 +1238,11 @@ impl<B: BackendOps + 'static> KansoState<B> {
         }
 
         // Raise elements in Space according to `StackingManager::render_order()` bottom-to-top.
+        let locked = self.is_session_locked();
         for id in self.wm.render_order() {
             if let Some(managed) = self.windows.get(&id) {
                 self.space
-                    .raise_element(&managed.window, focused_id == Some(id));
+                    .raise_element(&managed.window, !locked && focused_id == Some(id));
             }
         }
 
@@ -1419,20 +1477,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
                 Response::Ok
             }
             Request::SetDpms { enabled } => {
-                let event = if enabled {
-                    PowerEvent::UserActivity
-                } else {
-                    PowerEvent::IdleBlankTimeout
-                };
-                self.handle_power_event(event);
-                // Ensure backend DPMS state directly matches explicit IPC request even if inhibited.
-                self.backend.set_dpms(&mut self.outputs, enabled);
-                if enabled {
-                    self.backend.request_redraw();
-                } else {
-                    self.fail_inactive_screencopy_frames();
-                }
-                self.broadcast_outputs_changed();
+                self.handle_power_event(PowerEvent::ForceDpms(enabled));
                 Response::Ok
             }
             Request::SetCaffeine { enabled } => {
@@ -1696,23 +1741,35 @@ impl<B: BackendOps + 'static> KansoState<B> {
         let Ok(root) = find_popup_root_surface(&PopupKind::Xdg(popup.clone())) else {
             return;
         };
-        let Some(win_id) = self.surface_to_window.get(&root.id()) else {
-            return;
+        let (mut target, root_loc) = if let Some(win_id) = self.surface_to_window.get(&root.id()) {
+            let Some(managed) = self.windows.get(win_id) else {
+                return;
+            };
+            let Some(win_loc) = self.space.element_location(&managed.window) else {
+                return;
+            };
+            let Some(out_geo) = self
+                .output_for_window(*win_id)
+                .and_then(|o| self.space.output_geometry(&o))
+            else {
+                return;
+            };
+            (out_geo, win_loc)
+        } else {
+            let Some(layer_bounds) = self.outputs.iter().filter(|mo| mo.enabled).find_map(|mo| {
+                let out_geo = self.space.output_geometry(&mo.output)?;
+                let map = layer_map_for_output(&mo.output);
+                let layer = map.layer_for_surface(&root, WindowSurfaceType::TOPLEVEL)?;
+                let layer_geo = map.layer_geometry(layer)?;
+                Some((out_geo, out_geo.loc + layer_geo.loc))
+            }) else {
+                return;
+            };
+            layer_bounds
         };
-        let Some(managed) = self.windows.get(win_id) else {
-            return;
-        };
-        let Some(win_loc) = self.space.element_location(&managed.window) else {
-            return;
-        };
-        let out = self
-            .output_for_window(*win_id)
-            .and_then(|o| self.space.output_geometry(&o));
-        let Some(mut target) = out else {
-            return;
-        };
+
         target.loc -= get_popup_toplevel_coords(&PopupKind::Xdg(popup.clone()));
-        target.loc -= win_loc;
+        target.loc -= root_loc;
 
         popup.with_pending_state(|state| {
             state.geometry = state.positioner.get_unconstrained_geometry(target);
@@ -2091,19 +2148,26 @@ impl<B: BackendOps + 'static> CompositorHandler for KansoState<B> {
                 drop(map);
 
                 let kb_interactivity = layer.cached_state().keyboard_interactivity;
-                let kb_focused_this_layer = self
-                    .seat
-                    .get_keyboard()
-                    .and_then(|kb| kb.current_focus())
+                let kb_focus = self.seat.get_keyboard().and_then(|kb| kb.current_focus());
+                let kb_focused_this_layer = kb_focus
+                    .as_ref()
                     .is_some_and(|f| &f.0 == layer.wl_surface());
-                if kb_interactivity == KeyboardInteractivity::Exclusive
-                    || self.exclusive_keyboard_layer().is_some()
+                let exclusive_needs_focus = !self.is_session_locked()
+                    && self.exclusive_keyboard_layer().as_ref().is_some_and(|ex| {
+                        kb_focus.as_ref().is_none_or(|f| &f.0 != ex.wl_surface())
+                    });
+                if (arranged_changed
+                    && !(kb_focused_this_layer
+                        && kb_interactivity == KeyboardInteractivity::OnDemand))
+                    || (!self.is_session_locked()
+                        && kb_interactivity == KeyboardInteractivity::Exclusive
+                        && !kb_focused_this_layer)
                     || (kb_focused_this_layer && kb_interactivity == KeyboardInteractivity::None)
-                    || (arranged_changed
-                        && !(kb_focused_this_layer
-                            && kb_interactivity == KeyboardInteractivity::OnDemand))
+                    || exclusive_needs_focus
                 {
                     self.sync_wm_to_wayland();
+                } else {
+                    self.schedule_pointer_focus_update();
                 }
                 break;
             }
@@ -2410,6 +2474,7 @@ impl<B: BackendOps + 'static> XdgShellHandler for KansoState<B> {
                 grab.ungrab(PopupUngrabStrategy::All);
                 return;
             }
+            self.last_pointer_hover = None;
             pointer.set_grab(self, PopupPointerGrab::new(&grab), serial, Focus::Keep);
         }
         self.active_popup_grab = Some(PopupGrabState {
@@ -2703,6 +2768,7 @@ impl<B: BackendOps + 'static> WlrLayerShellHandler for KansoState<B> {
     }
 
     fn new_popup(&mut self, _parent: WlrLayerSurface, popup: PopupSurface) {
+        self.unconstrain_popup(&popup);
         if let Err(err) = self.popups.track_popup(PopupKind::from(popup)) {
             warn!(error = %err, "failed tracking layer popup");
         }
@@ -2820,6 +2886,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
             self.active_popup_grab = Some(grab_state);
             return;
         }
+        self.last_pointer_hover = None;
         if grab_state.has_keyboard_grab {
             if let Some(kb) = self.seat.get_keyboard() {
                 if kb.is_grabbed()
@@ -2863,6 +2930,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
                     .previous_serial()
                     .is_some_and(|prev| pointer.has_grab(prev)))
         {
+            self.last_pointer_hover = None;
             pointer.unset_grab(self, serial, now);
         }
     }
@@ -3164,6 +3232,7 @@ impl<B: BackendOps + 'static> SessionLockHandler for KansoState<B> {
         let now = InputTime::now();
         let pointer = self.pointer.clone();
         pointer.unset_grab(self, serial, now);
+        self.last_pointer_hover = None;
         let loc = pointer.current_location();
         pointer.motion(
             self,

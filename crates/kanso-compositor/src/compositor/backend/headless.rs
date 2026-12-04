@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use kanso_config::{InputConfig, ValidatedConfig};
@@ -20,7 +20,9 @@ use smithay::utils::{IsAlive, Transform};
 use tracing::{info, warn};
 
 use super::BackendOps;
-use crate::compositor::render::CursorCache;
+use crate::compositor::render::{
+    has_eligible_frame_callbacks, send_headless_frame_callbacks_output, CursorCache,
+};
 use crate::compositor::screencopy::fulfill_screencopy_frames_with_cache;
 use crate::compositor::state::{build_output_from_snapshot, KansoState, ManagedOutput};
 use crate::compositor::util::{convert_output_mode, convert_scale_rules};
@@ -189,14 +191,61 @@ pub fn run(
         "headless backend ready"
     );
 
+    const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+    let mut last_frame_tick = Instant::now()
+        .checked_sub(FRAME_INTERVAL)
+        .unwrap_or_else(Instant::now);
+
     while state.running {
-        if let Err(err) = event_loop.dispatch(Some(Duration::from_millis(50)), &mut state) {
+        let locked = state.is_session_locked();
+        let has_pending_frames = state.outputs.iter().any(|mo| {
+            mo.enabled
+                && mo.dpms_on
+                && has_eligible_frame_callbacks(locked, &state.outputs, &state.space, &mo.output)
+        });
+        let dispatch_timeout = if has_pending_frames {
+            FRAME_INTERVAL.saturating_sub(last_frame_tick.elapsed())
+        } else {
+            Duration::from_millis(50)
+        };
+
+        if let Err(err) = event_loop.dispatch(Some(dispatch_timeout), &mut state) {
             warn!(error = %err, "calloop dispatch error");
             break;
         }
         if state.screencopy_state.has_ready_pending() {
             process_headless_screencopy(&mut state);
         }
+
+        if last_frame_tick.elapsed() >= FRAME_INTERVAL {
+            let locked = state.is_session_locked();
+            let now: Duration = state.clock.now().into();
+            let mut sent_any = false;
+            for mo in &state.outputs {
+                if mo.enabled
+                    && mo.dpms_on
+                    && has_eligible_frame_callbacks(
+                        locked,
+                        &state.outputs,
+                        &state.space,
+                        &mo.output,
+                    )
+                {
+                    send_headless_frame_callbacks_output(
+                        locked,
+                        &state.outputs,
+                        &state.space,
+                        &mo.output,
+                        now,
+                    );
+                    sent_any = true;
+                }
+            }
+            if sent_any {
+                last_frame_tick = Instant::now();
+            }
+        }
+
         state.space.refresh();
         state.popups.cleanup();
         if let Err(err) = display_handle.flush_clients() {

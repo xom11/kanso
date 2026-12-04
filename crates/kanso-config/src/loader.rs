@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use regex::Regex;
 
@@ -48,10 +48,47 @@ fn is_glob_pattern(pattern: &str) -> bool {
     pattern.contains('*') || pattern.contains('?') || pattern.contains('[')
 }
 
+fn absolutize_without_symlinks(path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    for comp in joined.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => match stack.last() {
+                Some(Component::Normal(_)) => {
+                    stack.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => stack.push(comp),
+            },
+            other => stack.push(other),
+        }
+    }
+    if stack.is_empty() {
+        PathBuf::from(".")
+    } else {
+        stack.iter().collect()
+    }
+}
+
+fn record_watch_alias(watch_aliases: &mut Vec<PathBuf>, pre_canonical: &Path, canonical: &Path) {
+    let alias = absolutize_without_symlinks(pre_canonical);
+    if alias != canonical && !watch_aliases.contains(&alias) {
+        watch_aliases.push(alias);
+    }
+}
+
 struct LoadState {
     visit_stack: Vec<PathBuf>,
     completed: HashSet<PathBuf>,
     loaded_files: Vec<PathBuf>,
+    watch_aliases: Vec<PathBuf>,
     merged: toml::Table,
     env_sources: BTreeMap<String, PathBuf>,
     autostart_sources: Vec<PathBuf>,
@@ -79,6 +116,7 @@ pub fn load_and_validate(path: &Path) -> Result<ValidatedConfig, Vec<ConfigError
         visit_stack: Vec::new(),
         completed: HashSet::new(),
         loaded_files: Vec::new(),
+        watch_aliases: Vec::new(),
         merged: toml::Table::new(),
         env_sources: BTreeMap::new(),
         autostart_sources: Vec::new(),
@@ -88,6 +126,7 @@ pub fn load_and_validate(path: &Path) -> Result<ValidatedConfig, Vec<ConfigError
         errors: Vec::new(),
     };
 
+    record_watch_alias(&mut state.watch_aliases, path, &canonical_root);
     load_file_recursive(&canonical_root, true, &mut state);
 
     if !state.errors.is_empty() {
@@ -98,6 +137,7 @@ pub fn load_and_validate(path: &Path) -> Result<ValidatedConfig, Vec<ConfigError
         state.merged,
         &canonical_root,
         state.loaded_files,
+        state.watch_aliases,
         state.env_sources,
         state.autostart_sources,
         state.keybinds_sources,
@@ -134,6 +174,7 @@ pub fn load_from_str(
         visit_stack: vec![virtual_path.to_path_buf()],
         completed: HashSet::new(),
         loaded_files: vec![virtual_path.to_path_buf()],
+        watch_aliases: Vec::new(),
         merged: toml::Table::new(),
         env_sources: BTreeMap::new(),
         autostart_sources: Vec::new(),
@@ -172,6 +213,7 @@ pub fn load_from_str(
         state.merged,
         virtual_path,
         state.loaded_files,
+        state.watch_aliases,
         state.env_sources,
         state.autostart_sources,
         state.keybinds_sources,
@@ -309,13 +351,19 @@ fn process_includes(table: &toml::Table, current_file: &Path, state: &mut LoadSt
 
             for path in matched {
                 match fs::canonicalize(&path) {
-                    Ok(canonical) => load_file_recursive(&canonical, false, state),
+                    Ok(canonical) => {
+                        record_watch_alias(&mut state.watch_aliases, &path, &canonical);
+                        load_file_recursive(&canonical, false, state);
+                    }
                     Err(source) => state.errors.push(ConfigError::Io { path, source }),
                 }
             }
         } else {
             match fs::canonicalize(&resolved) {
-                Ok(canonical) => load_file_recursive(&canonical, false, state),
+                Ok(canonical) => {
+                    record_watch_alias(&mut state.watch_aliases, &resolved, &canonical);
+                    load_file_recursive(&canonical, false, state);
+                }
                 Err(_) => state.errors.push(ConfigError::IncludeNotFound {
                     path: resolved,
                     included_from: current_file.to_path_buf(),
@@ -416,6 +464,7 @@ fn finalize_and_validate(
     merged: toml::Table,
     root_path: &Path,
     loaded_files: Vec<PathBuf>,
+    mut watch_aliases: Vec<PathBuf>,
     env_sources: BTreeMap<String, PathBuf>,
     autostart_sources: Vec<PathBuf>,
     keybinds_sources: BTreeMap<String, PathBuf>,
@@ -464,7 +513,7 @@ fn finalize_and_validate(
     }
 
     let (launcher_file, launcher_table, inline_launcher_chords) =
-        resolve_and_load_launcher(&config, root_path, &mut errors);
+        resolve_and_load_launcher(&config, root_path, &mut watch_aliases, &mut errors);
 
     let launcher_len = launcher_table.as_ref().map_or(0, |t| t.entries.len());
     let mut keybinds =
@@ -675,6 +724,7 @@ fn finalize_and_validate(
         launcher_table,
         launcher_file,
         loaded_files,
+        watch_aliases,
     })
 }
 
@@ -981,6 +1031,7 @@ fn validate_action(action: &ActionConfig, max_workspaces: u8) -> Result<(), Stri
 fn resolve_and_load_launcher(
     config: &Config,
     root_path: &Path,
+    watch_aliases: &mut Vec<PathBuf>,
     errors: &mut Vec<ConfigError>,
 ) -> (Option<PathBuf>, Option<LauncherTable>, HashSet<String>) {
     let base_dir = root_path.parent().unwrap_or_else(|| Path::new("."));
@@ -1014,6 +1065,7 @@ fn resolve_and_load_launcher(
         .filter(|s| !s.trim().is_empty())
         .map(|raw| resolve_relative_path(raw, base_dir));
 
+    let mut launcher_aliases = Vec::new();
     let chosen = match (resolved_launcher, resolved_outputs) {
         (Some(a), Some(b)) => {
             let a_cmp = fs::canonicalize(&a).unwrap_or_else(|_| a.clone());
@@ -1030,11 +1082,19 @@ fn resolve_and_load_launcher(
                 });
                 None
             } else {
+                launcher_aliases.push(a);
+                launcher_aliases.push(b);
                 Some(a_cmp)
             }
         }
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
+        (Some(a), None) => {
+            launcher_aliases.push(a.clone());
+            Some(a)
+        }
+        (None, Some(b)) => {
+            launcher_aliases.push(b.clone());
+            Some(b)
+        }
         (None, None) => None,
     };
 
@@ -1042,6 +1102,9 @@ fn resolve_and_load_launcher(
         Some(launcher_path) => match load_launcher_toml(&launcher_path) {
             Ok(table) => {
                 let canonical = fs::canonicalize(&launcher_path).unwrap_or(launcher_path);
+                for raw_alias in &launcher_aliases {
+                    record_watch_alias(watch_aliases, raw_alias, &canonical);
+                }
                 (Some(canonical), Some(table))
             }
             Err(err) => {

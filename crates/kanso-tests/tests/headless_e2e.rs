@@ -22,8 +22,8 @@ use kanso_ipc::{
 use tempfile::TempDir;
 use wayland_client::backend::ObjectId;
 use wayland_client::protocol::{
-    wl_buffer, wl_compositor, wl_keyboard, wl_output, wl_registry, wl_seat, wl_shm, wl_shm_pool,
-    wl_surface,
+    wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry,
+    wl_seat, wl_shm, wl_shm_pool, wl_surface,
 };
 use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
 use wayland_protocols::ext::session_lock::v1::client::{
@@ -212,7 +212,6 @@ impl HeadlessCompositor {
     }
 
     fn spawn_with_env(initial_config: &str, extra_env: &[(&str, &str)]) -> Result<Self> {
-        let bin = find_or_build_kanso_binary();
         let runtime_dir = tempfile::Builder::new()
             .prefix("kanso-e2e-")
             .tempdir()
@@ -222,6 +221,17 @@ impl HeadlessCompositor {
 
         let config_path = runtime_dir.path().join("config.toml");
         fs::write(&config_path, initial_config).context("write headless test config")?;
+        Self::spawn_in_runtime_with_config_path(runtime_dir, config_path, extra_env)
+    }
+
+    fn spawn_in_runtime_with_config_path(
+        runtime_dir: TempDir,
+        config_path: PathBuf,
+        extra_env: &[(&str, &str)],
+    ) -> Result<Self> {
+        let bin = find_or_build_kanso_binary();
+        fs::set_permissions(runtime_dir.path(), PermissionsExt::from_mode(0o700))
+            .context("chmod 0700 XDG_RUNTIME_DIR")?;
 
         let log_path = runtime_dir.path().join("compositor.log");
         let stdout_file = File::create(&log_path).context("create compositor log")?;
@@ -758,11 +768,15 @@ struct LayerShellClientState {
     output: Option<wl_output::WlOutput>,
     seat: Option<wl_seat::WlSeat>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    pointer: Option<wl_pointer::WlPointer>,
     layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
     layer_configures: Vec<(u32, u32, u32)>,
     layer_closed: bool,
     keyboard_enters: Vec<ObjectId>,
     current_keyboard_focus: Option<ObjectId>,
+    pointer_enters: Vec<(ObjectId, f64, f64)>,
+    pointer_motions: Vec<(u32, f64, f64)>,
+    frame_callbacks_done: usize,
 }
 
 impl LayerShellClientState {
@@ -773,11 +787,15 @@ impl LayerShellClientState {
             output: None,
             seat: None,
             keyboard: None,
+            pointer: None,
             layer_shell: None,
             layer_configures: Vec::new(),
             layer_closed: false,
             keyboard_enters: Vec::new(),
             current_keyboard_focus: None,
+            pointer_enters: Vec::new(),
+            pointer_motions: Vec::new(),
+            frame_callbacks_done: 0,
         }
     }
 }
@@ -841,6 +859,9 @@ impl Dispatch<wl_seat::WlSeat, ()> for LayerShellClientState {
                 if caps.contains(wl_seat::Capability::Keyboard) && state.keyboard.is_none() {
                     state.keyboard = Some(seat.get_keyboard(qh, ()));
                 }
+                if caps.contains(wl_seat::Capability::Pointer) && state.pointer.is_none() {
+                    state.pointer = Some(seat.get_pointer(qh, ()));
+                }
             }
         }
     }
@@ -867,6 +888,53 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for LayerShellClientState {
                 }
             }
             _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_pointer::WlPointer, ()> for LayerShellClientState {
+    fn event(
+        state: &mut Self,
+        _: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter {
+                surface,
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                state
+                    .pointer_enters
+                    .push((surface.id(), surface_x, surface_y));
+            }
+            wl_pointer::Event::Motion {
+                time,
+                surface_x,
+                surface_y,
+            } => {
+                state.pointer_motions.push((time, surface_x, surface_y));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, ()> for LayerShellClientState {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if matches!(event, wl_callback::Event::Done { .. }) {
+            state.frame_callbacks_done += 1;
         }
     }
 }
@@ -3320,6 +3388,551 @@ fn headless_ime_grab_virtual_keyboard_and_popup_grab_coexist() -> Result<()> {
     drop(ime_conn);
     drop(app_eq);
     drop(app_conn);
+
+    let status = compositor.quit_and_wait()?;
+    assert!(status.success(), "expected clean exit 0, got {status}");
+    Ok(())
+}
+
+#[test]
+fn headless_exclusive_layer_receives_frame_callbacks_without_spurious_pointer_motion() -> Result<()>
+{
+    let compositor = HeadlessCompositor::spawn(&minimal_headless_config(0))?;
+    let mut ipc = compositor.connect_ipc()?;
+    let conn = compositor.connect_wayland()?;
+    let mut event_queue: EventQueue<LayerShellClientState> = conn.new_event_queue();
+    let qh = event_queue.handle();
+
+    let mut state = LayerShellClientState::new();
+    let _registry = conn.display().get_registry(&qh, ());
+    event_queue.roundtrip(&mut state)?;
+    for _ in 0..10 {
+        event_queue.roundtrip(&mut state)?;
+        if state.keyboard.is_some() && state.pointer.is_some() {
+            break;
+        }
+    }
+    event_queue.roundtrip(&mut state)?;
+
+    let wl_comp = state
+        .compositor
+        .as_ref()
+        .context("wl_compositor global missing")?
+        .clone();
+    let shm = state.shm.as_ref().context("wl_shm global missing")?.clone();
+    let output = state
+        .output
+        .as_ref()
+        .context("wl_output global missing")?
+        .clone();
+    let layer_shell = state
+        .layer_shell
+        .as_ref()
+        .context("zwlr_layer_shell_v1 global missing")?
+        .clone();
+    anyhow::ensure!(
+        state.pointer.is_some(),
+        "wl_seat did not advertise Pointer capability"
+    );
+
+    let surface = wl_comp.create_surface(&qh, ());
+    let layer_surface = layer_shell.get_layer_surface(
+        &surface,
+        Some(&output),
+        zwlr_layer_shell_v1::Layer::Overlay,
+        "dim".to_owned(),
+        &qh,
+        (),
+    );
+    layer_surface.set_size(0, 0);
+    layer_surface.set_anchor(
+        zwlr_layer_surface_v1::Anchor::Top
+            | zwlr_layer_surface_v1::Anchor::Bottom
+            | zwlr_layer_surface_v1::Anchor::Left
+            | zwlr_layer_surface_v1::Anchor::Right,
+    );
+    layer_surface
+        .set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive);
+    layer_surface.set_exclusive_zone(-1);
+    surface.commit();
+
+    for _ in 0..20 {
+        event_queue.roundtrip(&mut state)?;
+        if !state.layer_configures.is_empty() {
+            break;
+        }
+    }
+    let (ack_serial, _, _) = *state
+        .layer_configures
+        .last()
+        .context("missing layer_surface configure")?;
+    layer_surface.ack_configure(ack_serial);
+
+    let (shm_file, pool, buffer) = create_1x1_argb_buffer(&shm, &qh);
+    let _cb1 = surface.frame(&qh, ());
+    surface.attach(Some(&buffer), 0, 0);
+    surface.damage(0, 0, 1, 1);
+    surface.commit();
+
+    let layer_surf_id = surface.id();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        event_queue.roundtrip(&mut state)?;
+        if state.frame_callbacks_done >= 1
+            && state
+                .pointer_enters
+                .iter()
+                .any(|(id, _, _)| *id == layer_surf_id)
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    anyhow::ensure!(
+        state.frame_callbacks_done >= 1,
+        "expected headless frame callback #1 to fire"
+    );
+    anyhow::ensure!(
+        state
+            .pointer_enters
+            .iter()
+            .any(|(id, _, _)| *id == layer_surf_id),
+        "expected wl_pointer.enter on exclusive layer surface"
+    );
+    assert!(
+        state.pointer_motions.is_empty(),
+        "unexpected wl_pointer.motion after initial map: {:?}",
+        state.pointer_motions
+    );
+
+    // Subsequent frame-driven commits must advance callbacks at ~60Hz with zero spurious motion.
+    for frame_num in 2..=4 {
+        let _cb = surface.frame(&qh, ());
+        surface.attach(Some(&buffer), 0, 0);
+        surface.damage(0, 0, 1, 1);
+        surface.commit();
+        let frame_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < frame_deadline {
+            event_queue.roundtrip(&mut state)?;
+            if state.frame_callbacks_done >= frame_num {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        anyhow::ensure!(
+            state.frame_callbacks_done >= frame_num,
+            "timed out waiting for headless frame callback #{frame_num}"
+        );
+    }
+
+    // Even an explicit `ReloadConfig` (`sync_wm_to_wayland`) must not emit spurious motion.
+    assert_eq!(ipc.send(&Request::ReloadConfig)?, Response::Ok);
+    for _ in 0..5 {
+        event_queue.roundtrip(&mut state)?;
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        state.pointer_motions.is_empty(),
+        "spurious wl_pointer.motion emitted while hover was unchanged: {:?}",
+        state.pointer_motions
+    );
+
+    layer_surface.destroy();
+    surface.destroy();
+    buffer.destroy();
+    pool.destroy();
+    drop(shm_file);
+    event_queue.roundtrip(&mut state)?;
+    drop(event_queue);
+    drop(conn);
+    drop(ipc);
+
+    let status = compositor.quit_and_wait()?;
+    assert!(status.success(), "expected clean exit 0, got {status}");
+    Ok(())
+}
+
+#[test]
+fn headless_home_manager_symlink_swap_triggers_atomic_auto_reload() -> Result<()> {
+    let runtime_dir = tempfile::Builder::new()
+        .prefix("kanso-e2e-hm-")
+        .tempdir()
+        .context("create isolated XDG_RUNTIME_DIR")?;
+    let store_dir = runtime_dir.path().join("store");
+    let hm_dir = runtime_dir.path().join("hm");
+    fs::create_dir_all(&store_dir)?;
+    fs::create_dir_all(&hm_dir)?;
+
+    let v1 = store_dir.join("v1.toml");
+    let v2 = store_dir.join("v2.toml");
+    let v3_invalid = store_dir.join("v3_invalid.toml");
+    fs::write(&v1, minimal_headless_config(0))?;
+    fs::write(
+        &v2,
+        minimal_headless_config(14).replace("workspaces = 4", "workspaces = 6"),
+    )?;
+    fs::write(&v3_invalid, "[general]\nunknown_hm_field = 123\n")?;
+
+    let hm_config = hm_dir.join("config.toml");
+    std::os::unix::fs::symlink(&v1, &hm_config)?;
+
+    let compositor =
+        HeadlessCompositor::spawn_in_runtime_with_config_path(runtime_dir, hm_config.clone(), &[])?;
+    let sub_client = compositor.connect_ipc()?;
+    let mut events = sub_client.subscribe()?;
+    let mut client = compositor.connect_ipc()?;
+
+    // Home Manager style atomic `mv -Tf` symlink swap (`symlink` + `rename`) must auto-reload.
+    let next_link = hm_dir.join("config.toml.next");
+    std::os::unix::fs::symlink(&v2, &next_link)?;
+    fs::rename(&next_link, &hm_config)?;
+
+    wait_for_event(
+        &mut events,
+        Duration::from_secs(5),
+        "auto ConfigReloaded(ok=true) on symlink swap",
+        |ev| {
+            matches!(
+                ev,
+                Event::ConfigReloaded {
+                    ok: true,
+                    error: None
+                }
+            )
+        },
+    )?;
+
+    match client.send(&Request::GetWorkspaces)? {
+        Response::Workspaces { workspaces } => assert_eq!(workspaces.len(), 6),
+        other => bail!("expected Response::Workspaces, got {other:?}"),
+    }
+
+    // Atomic symlink swap to an invalid config emits ConfigReloaded(ok=false) and preserves v2.
+    std::os::unix::fs::symlink(&v3_invalid, &next_link)?;
+    fs::rename(&next_link, &hm_config)?;
+
+    wait_for_event(
+        &mut events,
+        Duration::from_secs(5),
+        "auto ConfigReloaded(ok=false) on invalid symlink swap",
+        |ev| {
+            matches!(
+                ev,
+                Event::ConfigReloaded {
+                    ok: false,
+                    error: Some(msg)
+                } if !msg.is_empty()
+            )
+        },
+    )?;
+
+    match client.send(&Request::GetWorkspaces)? {
+        Response::Workspaces { workspaces } => assert_eq!(workspaces.len(), 6),
+        other => bail!("expected Response::Workspaces, got {other:?}"),
+    }
+
+    drop(events);
+    drop(client);
+    let status = compositor.quit_and_wait()?;
+    assert!(status.success(), "expected clean exit 0, got {status}");
+    Ok(())
+}
+
+#[test]
+fn headless_set_dpms_under_caffeine_stays_consistent_and_emits_single_output_changed() -> Result<()>
+{
+    let compositor = HeadlessCompositor::spawn(&minimal_headless_config(0))?;
+    let sub_client = compositor.connect_ipc()?;
+    let mut events = sub_client.subscribe()?;
+    let mut client = compositor.connect_ipc()?;
+
+    assert_eq!(
+        client.send(&Request::SetCaffeine {
+            enabled: Some(true),
+        })?,
+        Response::Ok
+    );
+    wait_for_event(
+        &mut events,
+        Duration::from_secs(5),
+        "CaffeineChanged(true)",
+        |ev| matches!(ev, Event::CaffeineChanged { enabled: true }),
+    )?;
+
+    // Turn DPMS off while caffeine=true; use CaffeineChanged(false) as a strict FIFO sentinel.
+    assert_eq!(
+        client.send(&Request::SetDpms { enabled: false })?,
+        Response::Ok
+    );
+    match client.send(&Request::GetStatus)? {
+        Response::Status {
+            dpms_on, caffeine, ..
+        } => {
+            assert!(!dpms_on, "status.dpms_on must become false under caffeine");
+            assert!(caffeine);
+        }
+        other => bail!("expected Response::Status, got {other:?}"),
+    }
+    match client.send(&Request::GetOutputs)? {
+        Response::Outputs { outputs } => {
+            assert!(!outputs.is_empty());
+            assert!(outputs.iter().all(|o| !o.dpms_on));
+        }
+        other => bail!("expected Response::Outputs, got {other:?}"),
+    }
+    // Idempotent second SetDpms(false) should emit zero extra OutputChanged events.
+    assert_eq!(
+        client.send(&Request::SetDpms { enabled: false })?,
+        Response::Ok
+    );
+    assert_eq!(
+        client.send(&Request::SetCaffeine {
+            enabled: Some(false),
+        })?,
+        Response::Ok
+    );
+
+    let mut off_output_events = Vec::new();
+    wait_for_event(
+        &mut events,
+        Duration::from_secs(5),
+        "CaffeineChanged(false) sentinel after SetDpms(false)",
+        |ev| {
+            if let Event::OutputChanged { outputs } = ev {
+                off_output_events.push(outputs.clone());
+            }
+            matches!(ev, Event::CaffeineChanged { enabled: false })
+        },
+    )?;
+    assert_eq!(
+        off_output_events.len(),
+        1,
+        "expected exactly one OutputChanged event for SetDpms(false), got {}",
+        off_output_events.len()
+    );
+    assert!(off_output_events[0].iter().all(|o| !o.dpms_on));
+
+    // Re-enable caffeine and turn DPMS back on.
+    assert_eq!(
+        client.send(&Request::SetCaffeine {
+            enabled: Some(true),
+        })?,
+        Response::Ok
+    );
+    wait_for_event(
+        &mut events,
+        Duration::from_secs(5),
+        "CaffeineChanged(true) before SetDpms(true)",
+        |ev| matches!(ev, Event::CaffeineChanged { enabled: true }),
+    )?;
+
+    assert_eq!(
+        client.send(&Request::SetDpms { enabled: true })?,
+        Response::Ok
+    );
+    match client.send(&Request::GetStatus)? {
+        Response::Status {
+            dpms_on, caffeine, ..
+        } => {
+            assert!(dpms_on, "status.dpms_on must become true under caffeine");
+            assert!(caffeine);
+        }
+        other => bail!("expected Response::Status, got {other:?}"),
+    }
+    match client.send(&Request::GetOutputs)? {
+        Response::Outputs { outputs } => {
+            assert!(!outputs.is_empty());
+            assert!(outputs.iter().all(|o| o.dpms_on));
+        }
+        other => bail!("expected Response::Outputs, got {other:?}"),
+    }
+    assert_eq!(
+        client.send(&Request::SetCaffeine {
+            enabled: Some(false),
+        })?,
+        Response::Ok
+    );
+
+    let mut on_output_events = Vec::new();
+    wait_for_event(
+        &mut events,
+        Duration::from_secs(5),
+        "CaffeineChanged(false) sentinel after SetDpms(true)",
+        |ev| {
+            if let Event::OutputChanged { outputs } = ev {
+                on_output_events.push(outputs.clone());
+            }
+            matches!(ev, Event::CaffeineChanged { enabled: false })
+        },
+    )?;
+    assert_eq!(
+        on_output_events.len(),
+        1,
+        "expected exactly one OutputChanged event for SetDpms(true), got {}",
+        on_output_events.len()
+    );
+    assert!(on_output_events[0].iter().all(|o| o.dpms_on));
+
+    drop(events);
+    drop(client);
+    let status = compositor.quit_and_wait()?;
+    assert!(status.success(), "expected clean exit 0, got {status}");
+    Ok(())
+}
+
+#[test]
+fn headless_reload_config_resizes_workspaces_migrates_windows_and_clamps_active() -> Result<()> {
+    let compositor = HeadlessCompositor::spawn(&minimal_headless_config(0))?;
+    let sub_client = compositor.connect_ipc()?;
+    let mut events = sub_client.subscribe()?;
+    let mut ipc = compositor.connect_ipc()?;
+
+    let conn = compositor.connect_wayland()?;
+    let mut event_queue: EventQueue<XdgClientState> = conn.new_event_queue();
+    let qh = event_queue.handle();
+    let mut client = XdgClientState::new();
+    let _registry = conn.display().get_registry(&qh, ());
+    event_queue.roundtrip(&mut client)?;
+    event_queue.roundtrip(&mut client)?;
+
+    let _w1_idx = client.spawn_window(&mut event_queue, "app.one", "W1")?;
+    let _w4_idx = client.spawn_window(&mut event_queue, "app.four", "W4")?;
+    let windows = wait_for_mapped_windows(&mut ipc, &mut event_queue, &mut client, 2)?;
+    let w1_id = find_window_id_by_title(&windows, "W1")?;
+    let w4_id = find_window_id_by_title(&windows, "W4")?;
+
+    focus_window_and_wait(&mut ipc, &mut events, &mut event_queue, &mut client, w4_id)?;
+    assert_eq!(
+        ipc.send(&Request::SendToWorkspace {
+            workspace: 4,
+            follow: true,
+        })?,
+        Response::Ok
+    );
+    wait_for_event(
+        &mut events,
+        Duration::from_secs(5),
+        "WorkspaceChanged(4)",
+        |ev| matches!(ev, Event::WorkspaceChanged { workspace: 4, .. }),
+    )?;
+
+    // Grow workspaces 4 -> 6 via reload-config.
+    fs::write(
+        &compositor.config_path,
+        minimal_headless_config(0).replace("workspaces = 4", "workspaces = 6"),
+    )?;
+    assert_eq!(ipc.send(&Request::ReloadConfig)?, Response::Ok);
+    wait_for_event(
+        &mut events,
+        Duration::from_secs(5),
+        "ConfigReloaded(ok=true) grow 4->6",
+        |ev| {
+            matches!(
+                ev,
+                Event::ConfigReloaded {
+                    ok: true,
+                    error: None
+                }
+            )
+        },
+    )?;
+
+    match ipc.send(&Request::GetWorkspaces)? {
+        Response::Workspaces { workspaces } => assert_eq!(workspaces.len(), 6),
+        other => bail!("expected Response::Workspaces, got {other:?}"),
+    }
+    assert_eq!(
+        ipc.send(&Request::SendToWorkspace {
+            workspace: 6,
+            follow: true,
+        })?,
+        Response::Ok
+    );
+    wait_for_event(
+        &mut events,
+        Duration::from_secs(5),
+        "WorkspaceChanged(6)",
+        |ev| matches!(ev, Event::WorkspaceChanged { workspace: 6, .. }),
+    )?;
+
+    // Shrink workspaces 6 -> 2: migrates W4 onto workspace 2 and clamps active workspace 6 -> 2.
+    fs::write(
+        &compositor.config_path,
+        minimal_headless_config(0).replace("workspaces = 4", "workspaces = 2"),
+    )?;
+    assert_eq!(ipc.send(&Request::ReloadConfig)?, Response::Ok);
+    wait_for_event(
+        &mut events,
+        Duration::from_secs(5),
+        "WorkspaceChanged(6 -> 2)",
+        |ev| {
+            matches!(
+                ev,
+                Event::WorkspaceChanged {
+                    workspace: 2,
+                    previous: Some(6),
+                    ..
+                }
+            )
+        },
+    )?;
+    wait_for_event(
+        &mut events,
+        Duration::from_secs(5),
+        "ConfigReloaded(ok=true) shrink 6->2",
+        |ev| {
+            matches!(
+                ev,
+                Event::ConfigReloaded {
+                    ok: true,
+                    error: None
+                }
+            )
+        },
+    )?;
+
+    match ipc.send(&Request::GetWorkspaces)? {
+        Response::Workspaces { workspaces } => {
+            assert_eq!(workspaces.len(), 2);
+            assert!(workspaces[1].focused);
+        }
+        other => bail!("expected Response::Workspaces, got {other:?}"),
+    }
+    match ipc.send(&Request::GetWindows)? {
+        Response::Windows { windows } => {
+            let w1 = windows
+                .iter()
+                .find(|w| w.id == w1_id)
+                .context("missing W1")?;
+            let w4 = windows
+                .iter()
+                .find(|w| w.id == w4_id)
+                .context("missing W4")?;
+            assert_eq!(w1.workspace, 1);
+            assert_eq!(w4.workspace, 2);
+        }
+        other => bail!("expected Response::Windows, got {other:?}"),
+    }
+
+    // Invalid reload (rule referencing workspace 5 when workspaces = 2) rejects atomically.
+    let invalid_cfg = format!(
+        "{}\n[[window_rule]]\napp_id = \"^app\\\\.four$\"\nworkspace = 5\n",
+        minimal_headless_config(0).replace("workspaces = 4", "workspaces = 2")
+    );
+    fs::write(&compositor.config_path, invalid_cfg)?;
+    match ipc.send(&Request::ReloadConfig)? {
+        Response::Error { .. } => {}
+        other => bail!("expected Response::Error for out-of-range rule workspace, got {other:?}"),
+    }
+    match ipc.send(&Request::GetWorkspaces)? {
+        Response::Workspaces { workspaces } => assert_eq!(workspaces.len(), 2),
+        other => bail!("expected Response::Workspaces, got {other:?}"),
+    }
+
+    drop(event_queue);
+    drop(conn);
+    drop(events);
+    drop(ipc);
 
     let status = compositor.quit_and_wait()?;
     assert!(status.success(), "expected clean exit 0, got {status}");

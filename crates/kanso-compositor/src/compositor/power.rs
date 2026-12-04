@@ -1,11 +1,15 @@
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use kanso_config::IdleConfig;
 use kanso_core::{PowerAction, PowerEvent, PowerState, PowerStateMachine};
 use kanso_ipc::Event;
+use nix::sys::signal::{killpg, Signal};
+use nix::unistd::Pid;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::{LoopHandle, RegistrationToken};
+use smithay::utils::IsAlive;
 use tracing::{debug, info, warn};
 
 use super::backend::BackendOps;
@@ -27,6 +31,7 @@ pub struct PowerManager {
     blank_timeout_fired: bool,
     suspend_timeout_fired: bool,
     pending_lock_child: Option<Child>,
+    pending_lock_with_fade: bool,
 }
 
 impl PowerManager {
@@ -45,6 +50,7 @@ impl PowerManager {
             blank_timeout_fired: false,
             suspend_timeout_fired: false,
             pending_lock_child: None,
+            pending_lock_with_fade: false,
         }
     }
 
@@ -71,12 +77,14 @@ impl PowerManager {
     /// Check non-blockingly whether a spawned session locker child is still running.
     pub fn is_lock_child_running(&mut self) -> bool {
         let Some(ref mut child) = self.pending_lock_child else {
+            self.pending_lock_with_fade = false;
             return false;
         };
         match child.try_wait() {
             Ok(None) => true,
             Ok(Some(_)) | Err(_) => {
                 self.pending_lock_child = None;
+                self.pending_lock_with_fade = false;
                 false
             }
         }
@@ -85,6 +93,22 @@ impl PowerManager {
     /// Reap the tracked session locker child if it has already exited.
     pub fn reap_lock_child(&mut self) {
         let _ = self.is_lock_child_running();
+    }
+
+    /// Kill any in-flight fade+lock child process group so an immediate lock can proceed.
+    pub(crate) fn kill_pending_lock_child(&mut self) {
+        self.pending_lock_with_fade = false;
+        let Some(mut child) = self.pending_lock_child.take() else {
+            return;
+        };
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        if let Ok(pgid) = i32::try_from(child.id()) {
+            let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     fn reset_idle_timers(&mut self, now: Instant) {
@@ -250,6 +274,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
             }
             PowerEvent::UserActivity
             | PowerEvent::SessionUnlocked
+            | PowerEvent::ForceDpms(true)
             | PowerEvent::Resume {
                 spurious_wake: false,
             } => {
@@ -282,8 +307,9 @@ impl<B: BackendOps + 'static> KansoState<B> {
                 enabled: now_caffeine,
             });
             let inhibit_logind = now_caffeine && self.config.config.idle.caffeine_inhibit_logind;
+            let loop_h = self.handle.clone();
             if let Some(ref mut logind) = self.logind {
-                logind.sync_caffeine_inhibitor(inhibit_logind);
+                logind.sync_caffeine_inhibitor(&loop_h, inhibit_logind);
             }
         }
 
@@ -304,16 +330,13 @@ impl<B: BackendOps + 'static> KansoState<B> {
         let seat = self.seat.clone();
         self.idle_notifier_state.notify_activity(&seat);
 
-        if !self.power.is_dpms_on() || self.power.is_locked() {
+        if !self.power.is_dpms_on() {
             self.handle_power_event(PowerEvent::UserActivity);
             return;
         }
 
         let now = Instant::now();
-        self.power.idle_since = now;
-        self.power.lock_timeout_fired = false;
-        self.power.blank_timeout_fired = false;
-        self.power.suspend_timeout_fired = false;
+        self.power.reset_idle_timers(now);
         if now.duration_since(self.power.last_activity_rearm) >= Duration::from_secs(1) {
             self.power.last_activity_rearm = now;
             let idle_cfg = self.config.config.idle.clone();
@@ -324,6 +347,8 @@ impl<B: BackendOps + 'static> KansoState<B> {
 
     /// Re-evaluate external idle inhibition from `zwp_idle_inhibit_manager_v1` and window rules.
     pub fn reconcile_idle_inhibition(&mut self) {
+        self.idle_inhibit_surfaces
+            .retain(|_, (surf, _)| surf.alive());
         let was_inhibited = self.power.last_inhibited;
         let surface_inhibited = self.has_active_surface_idle_inhibitor();
         let rule_inhibited = self.wm.any_idle_inhibited();
@@ -351,9 +376,18 @@ impl<B: BackendOps + 'static> KansoState<B> {
         for &action in actions {
             match action {
                 PowerAction::StartLock { skip_fade } => {
-                    if self.power.is_locked() || self.power.is_lock_child_running() {
+                    if self.power.is_locked() {
                         debug!("skipping duplicate session locker spawn");
                         continue;
+                    }
+                    if self.power.is_lock_child_running() {
+                        if skip_fade && self.power.pending_lock_with_fade {
+                            info!("preempting fade command for immediate session lock");
+                            self.power.kill_pending_lock_child();
+                        } else {
+                            debug!("skipping duplicate session locker spawn");
+                            continue;
+                        }
                     }
                     let Some(ref raw_lock_cmd) = self.config.config.idle.lock_cmd else {
                         debug!("StartLock requested but idle.lock_cmd is unset");
@@ -366,24 +400,13 @@ impl<B: BackendOps + 'static> KansoState<B> {
                         continue;
                     }
 
-                    let shell_cmd = if !skip_fade {
-                        if let Some(ref raw_fade) = self.config.config.idle.fade_cmd {
-                            let fade = kanso_config::expand_tilde(raw_fade.trim())
-                                .to_string_lossy()
-                                .to_string();
-                            if !fade.trim().is_empty() {
-                                format!("{} && exec {}", fade.trim(), lock_cmd.trim())
-                            } else {
-                                lock_cmd
-                            }
-                        } else {
-                            lock_cmd
-                        }
-                    } else {
-                        lock_cmd
-                    };
+                    let (shell_cmd, with_fade) = format_lock_shell_command(
+                        &lock_cmd,
+                        self.config.config.idle.fade_cmd.as_deref(),
+                        skip_fade,
+                    );
 
-                    info!(skip_fade, "starting session locker");
+                    info!(skip_fade, with_fade, "starting session locker");
                     let mut env = self.spawn_env();
                     env.extra.insert(
                         "KANSO_LOCK_SKIP_FADE".to_string(),
@@ -394,14 +417,17 @@ impl<B: BackendOps + 'static> KansoState<B> {
                         .arg(&shell_cmd)
                         .stdin(Stdio::null())
                         .stdout(Stdio::null())
-                        .stderr(Stdio::null());
+                        .stderr(Stdio::null())
+                        .process_group(0);
                     env.apply(&mut cmd);
                     reset_child_signal_mask(&mut cmd);
                     match cmd.spawn() {
                         Ok(child) => {
                             self.power.pending_lock_child = Some(child);
+                            self.power.pending_lock_with_fade = with_fade;
                         }
                         Err(err) => {
+                            self.power.pending_lock_with_fade = false;
                             warn!(command = %shell_cmd, error = %err, "failed to spawn session locker");
                         }
                     }
@@ -429,5 +455,79 @@ impl<B: BackendOps + 'static> KansoState<B> {
                 }
             }
         }
+    }
+}
+
+pub(crate) fn format_lock_shell_command(
+    lock_cmd: &str,
+    fade_cmd: Option<&str>,
+    skip_fade: bool,
+) -> (String, bool) {
+    let lock = lock_cmd.trim();
+    if !skip_fade {
+        if let Some(raw_fade) = fade_cmd {
+            let fade = kanso_config::expand_tilde(raw_fade.trim())
+                .to_string_lossy()
+                .to_string();
+            let fade_trimmed = fade.trim();
+            if !fade_trimmed.is_empty() {
+                return (format!("{{ {fade_trimmed}; }} && {{ {lock}; }}"), true);
+            }
+        }
+    }
+    (lock.to_string(), false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compound_lock_command_formats_fade_and_lock_safely() {
+        assert_eq!(
+            format_lock_shell_command(
+                "  hyprlock --immediate  ",
+                Some("  chayang -d 1 || true  "),
+                false
+            ),
+            (
+                "{ chayang -d 1 || true; } && { hyprlock --immediate; }".to_string(),
+                true
+            )
+        );
+        assert_eq!(
+            format_lock_shell_command("hyprlock", Some("chayang -d 1"), true),
+            ("hyprlock".to_string(), false)
+        );
+        assert_eq!(
+            format_lock_shell_command("hyprlock", Some("   "), false),
+            ("hyprlock".to_string(), false)
+        );
+        assert_eq!(
+            format_lock_shell_command("hyprlock", None, false),
+            ("hyprlock".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn fade_preemption_kills_pending_fade_process_group_and_clears_state() {
+        let mut pm = PowerManager::new();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        let child = cmd.spawn().unwrap();
+        pm.pending_lock_child = Some(child);
+        pm.pending_lock_with_fade = true;
+
+        assert!(pm.is_lock_child_running());
+        assert!(pm.pending_lock_with_fade);
+
+        pm.kill_pending_lock_child();
+        assert!(!pm.is_lock_child_running());
+        assert!(!pm.pending_lock_with_fade);
+        assert!(pm.pending_lock_child.is_none());
     }
 }

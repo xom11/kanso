@@ -15,20 +15,29 @@ use super::backend::BackendOps;
 use super::state::KansoState;
 use super::util::{reset_child_signal_mask, SpawnEnv};
 
-/// Notifications received from `systemd-logind` over the system D-Bus.
+/// Notifications received from `systemd-logind` over the system D-Bus and async hook workers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogindEvent {
     PrepareForSleep(bool),
+    WakeHookCompleted { gen: u64, spurious_wake: bool },
+    MonitorExited,
 }
 
 /// Bridges `systemd-logind` sleep/wake signals and inhibitors without adding D-Bus crate dependencies.
 #[derive(Debug)]
 pub struct LogindBridge {
+    event_tx: Option<channel::Sender<LogindEvent>>,
+    channel_token: Option<RegistrationToken>,
     monitor_child: Option<Child>,
     monitor_thread: Option<JoinHandle<()>>,
+    monitor_restart_token: Option<RegistrationToken>,
+    monitor_backoff_secs: u64,
     delay_child: Option<Child>,
     caffeine_child: Option<Child>,
     sleep_fallback_token: Option<RegistrationToken>,
+    caffeine_fallback_token: Option<RegistrationToken>,
+    wake_hook_gen: u64,
+    shutting_down: bool,
 }
 
 impl LogindBridge {
@@ -37,12 +46,89 @@ impl LogindBridge {
         loop_handle: &LoopHandle<'static, KansoState<B>>,
         caffeine_inhibit: bool,
     ) -> Self {
+        let (tx, rx) = channel::channel::<LogindEvent>();
+        let channel_token = match loop_handle.insert_source(rx, |evt, _, state| {
+            if let ChannelEvent::Msg(logind_evt) = evt {
+                state.handle_logind_event(logind_evt);
+            }
+        }) {
+            Ok(tok) => Some(tok),
+            Err(err) => {
+                warn!(error = %err, "failed registering logind event channel");
+                None
+            }
+        };
+
         let mut bridge = Self {
+            event_tx: channel_token.as_ref().map(|_| tx),
+            channel_token,
             monitor_child: None,
             monitor_thread: None,
+            monitor_restart_token: None,
+            monitor_backoff_secs: 1,
             delay_child: None,
             caffeine_child: None,
             sleep_fallback_token: None,
+            caffeine_fallback_token: None,
+            wake_hook_gen: 0,
+            shutting_down: false,
+        };
+
+        bridge.spawn_monitor(loop_handle);
+        bridge.acquire_delay_lock();
+        bridge.sync_caffeine_inhibitor(loop_handle, caffeine_inhibit);
+        bridge
+    }
+
+    pub(crate) fn bump_wake_hook_gen(&mut self) -> u64 {
+        self.wake_hook_gen = self.wake_hook_gen.wrapping_add(1);
+        self.wake_hook_gen
+    }
+
+    pub(crate) fn wake_hook_gen(&self) -> u64 {
+        self.wake_hook_gen
+    }
+
+    pub(crate) fn event_sender(&self) -> Option<channel::Sender<LogindEvent>> {
+        self.event_tx.clone()
+    }
+
+    pub(crate) fn reset_monitor_backoff(&mut self) {
+        self.monitor_backoff_secs = 1;
+    }
+
+    pub(crate) fn on_monitor_exited<B: BackendOps + 'static>(
+        &mut self,
+        loop_handle: &LoopHandle<'static, KansoState<B>>,
+    ) {
+        if self.shutting_down {
+            return;
+        }
+        kill_and_wait(&mut self.monitor_child);
+        if let Some(handle) = self.monitor_thread.take() {
+            let _ = handle.join();
+        }
+        warn!("dbus-monitor exited unexpectedly; scheduling backoff restart");
+        self.schedule_monitor_restart(loop_handle);
+    }
+
+    fn spawn_monitor<B: BackendOps + 'static>(
+        &mut self,
+        loop_handle: &LoopHandle<'static, KansoState<B>>,
+    ) {
+        if self.shutting_down {
+            return;
+        }
+        if let Some(tok) = self.monitor_restart_token.take() {
+            loop_handle.remove(tok);
+        }
+        kill_and_wait(&mut self.monitor_child);
+        if let Some(handle) = self.monitor_thread.take() {
+            let _ = handle.join();
+        }
+
+        let Some(tx) = self.event_tx.clone() else {
+            return;
         };
 
         let mut cmd = Command::new("dbus-monitor");
@@ -59,61 +145,82 @@ impl LogindBridge {
         match cmd.spawn() {
             Ok(mut child) => {
                 let stdout = child.stdout.take();
-                bridge.monitor_child = Some(child);
+                self.monitor_child = Some(child);
 
                 if let Some(out) = stdout {
-                    let (tx, rx) = channel::channel::<LogindEvent>();
-                    if let Err(err) = loop_handle.insert_source(rx, |evt, _, state| {
-                        if let ChannelEvent::Msg(logind_evt) = evt {
-                            state.handle_logind_event(logind_evt);
-                        }
-                    }) {
-                        warn!(error = %err, "failed registering logind event channel");
-                    } else {
-                        match thread::Builder::new()
-                            .name("kanso-logind-monitor".to_string())
-                            .spawn(move || {
-                                let mut parser = DbusMonitorParser::default();
-                                let reader = BufReader::new(out);
-                                for line in reader.lines() {
-                                    match line {
-                                        Ok(raw) => {
-                                            if let Some(entering) = parser.feed_line(&raw) {
-                                                if tx
-                                                    .send(LogindEvent::PrepareForSleep(entering))
-                                                    .is_err()
-                                                {
-                                                    break;
-                                                }
+                    match thread::Builder::new()
+                        .name("kanso-logind-monitor".to_string())
+                        .spawn(move || {
+                            let mut parser = DbusMonitorParser::default();
+                            let reader = BufReader::new(out);
+                            for line in reader.lines() {
+                                match line {
+                                    Ok(raw) => {
+                                        if let Some(entering) = parser.feed_line(&raw) {
+                                            if tx
+                                                .send(LogindEvent::PrepareForSleep(entering))
+                                                .is_err()
+                                            {
+                                                return;
                                             }
                                         }
-                                        Err(err) => {
-                                            debug!(error = %err, "dbus-monitor stream ended");
-                                            break;
-                                        }
+                                    }
+                                    Err(err) => {
+                                        debug!(error = %err, "dbus-monitor stream ended");
+                                        break;
                                     }
                                 }
-                                debug!("logind PrepareForSleep monitor thread exiting");
-                            }) {
-                            Ok(handle) => bridge.monitor_thread = Some(handle),
-                            Err(err) => {
-                                warn!(error = %err, "failed spawning logind monitor thread");
                             }
+                            debug!("logind PrepareForSleep monitor thread exiting");
+                            let _ = tx.send(LogindEvent::MonitorExited);
+                        }) {
+                        Ok(handle) => self.monitor_thread = Some(handle),
+                        Err(err) => {
+                            warn!(error = %err, "failed spawning logind monitor thread");
+                            kill_and_wait(&mut self.monitor_child);
+                            self.schedule_monitor_restart(loop_handle);
                         }
                     }
+                } else {
+                    kill_and_wait(&mut self.monitor_child);
+                    self.schedule_monitor_restart(loop_handle);
                 }
             }
             Err(err) => {
                 warn!(
                     error = %err,
-                    "failed starting dbus-monitor for logind; sleep/wake hooks inactive"
+                    "failed starting dbus-monitor for logind; scheduling restart backoff"
                 );
+                self.schedule_monitor_restart(loop_handle);
             }
         }
+    }
 
-        bridge.acquire_delay_lock();
-        bridge.sync_caffeine_inhibitor(caffeine_inhibit);
-        bridge
+    fn schedule_monitor_restart<B: BackendOps + 'static>(
+        &mut self,
+        loop_handle: &LoopHandle<'static, KansoState<B>>,
+    ) {
+        if self.shutting_down {
+            return;
+        }
+        if let Some(tok) = self.monitor_restart_token.take() {
+            loop_handle.remove(tok);
+        }
+        let delay_secs = self.monitor_backoff_secs.clamp(1, 30);
+        self.monitor_backoff_secs = delay_secs.saturating_mul(2).min(30);
+        if let Ok(tok) = loop_handle.insert_source(
+            Timer::from_duration(Duration::from_secs(delay_secs)),
+            |_, _, state| {
+                let loop_h = state.handle.clone();
+                if let Some(ref mut logind) = state.logind {
+                    logind.monitor_restart_token = None;
+                    logind.spawn_monitor(&loop_h);
+                }
+                TimeoutAction::Drop
+            },
+        ) {
+            self.monitor_restart_token = Some(tok);
+        }
     }
 
     /// Reap any exited managed child processes (`dbus-monitor` / `systemd-inhibit`) non-blockingly.
@@ -176,6 +283,15 @@ impl LogindBridge {
         }
     }
 
+    fn cancel_caffeine_fallback_timer<B: BackendOps + 'static>(
+        &mut self,
+        loop_handle: &LoopHandle<'static, KansoState<B>>,
+    ) {
+        if let Some(tok) = self.caffeine_fallback_token.take() {
+            loop_handle.remove(tok);
+        }
+    }
+
     /// Arm a 2-second safety fallback timer to release the sleep delay inhibitor if locking hangs.
     pub fn arm_sleep_fallback_timer<B: BackendOps + 'static>(
         &mut self,
@@ -201,8 +317,14 @@ impl LogindBridge {
         }
     }
 
-    /// Acquire or release a blocking `systemd-inhibit` lock corresponding to Kanso caffeine mode.
-    pub fn sync_caffeine_inhibitor(&mut self, enable: bool) {
+    /// Acquire or release a blocking `systemd-inhibit` lock corresponding to Kanso caffeine mode,
+    /// falling back asynchronously after 60ms if polkit rejects `sleep:handle-lid-switch`.
+    pub fn sync_caffeine_inhibitor<B: BackendOps + 'static>(
+        &mut self,
+        loop_handle: &LoopHandle<'static, KansoState<B>>,
+        enable: bool,
+    ) {
+        self.cancel_caffeine_fallback_timer(loop_handle);
         if !enable {
             if kill_and_wait(&mut self.caffeine_child) {
                 debug!("released logind caffeine inhibitor");
@@ -215,32 +337,45 @@ impl LogindBridge {
         }
 
         match spawn_inhibit_block("idle:sleep:handle-lid-switch") {
-            Ok(mut child) => {
-                // Poll briefly (~50ms) in case polkit policy denies sleep/handle-lid-switch block.
-                let mut exited_early = false;
-                for _ in 0..5 {
-                    thread::sleep(Duration::from_millis(10));
-                    match child.try_wait() {
-                        Ok(Some(_)) | Err(_) => {
-                            exited_early = true;
-                            break;
-                        }
-                        Ok(None) => {}
-                    }
-                }
-                if !exited_early {
-                    info!(
-                        pid = child.id(),
-                        what = "idle:sleep:handle-lid-switch",
-                        "acquired logind caffeine inhibitor"
-                    );
-                    self.caffeine_child = Some(child);
-                    return;
-                }
-                let _ = child.wait();
-                debug!(
-                    "systemd-inhibit --what=idle:sleep:handle-lid-switch exited early; falling back to --what=idle"
+            Ok(child) => {
+                info!(
+                    pid = child.id(),
+                    what = "idle:sleep:handle-lid-switch",
+                    "acquired logind caffeine inhibitor"
                 );
+                self.caffeine_child = Some(child);
+                if let Ok(tok) = loop_handle.insert_source(
+                    Timer::from_duration(Duration::from_millis(60)),
+                    |_, _, state| {
+                        let still_wanted =
+                            state.power.caffeine() && state.config.config.idle.caffeine_inhibit_logind;
+                        if let Some(ref mut logind) = state.logind {
+                            logind.caffeine_fallback_token = None;
+                            if still_wanted && !is_child_running(&mut logind.caffeine_child) {
+                                debug!(
+                                    "systemd-inhibit --what=idle:sleep:handle-lid-switch exited early; falling back to --what=idle"
+                                );
+                                match spawn_inhibit_block("idle") {
+                                    Ok(fallback_child) => {
+                                        info!(
+                                            pid = fallback_child.id(),
+                                            what = "idle",
+                                            "acquired logind caffeine idle inhibitor"
+                                        );
+                                        logind.caffeine_child = Some(fallback_child);
+                                    }
+                                    Err(err) => {
+                                        warn!(error = %err, "failed spawning logind caffeine idle inhibitor");
+                                    }
+                                }
+                            }
+                        }
+                        TimeoutAction::Drop
+                    },
+                ) {
+                    self.caffeine_fallback_token = Some(tok);
+                }
+                return;
             }
             Err(err) => {
                 debug!(error = %err, "failed spawning full logind caffeine inhibitor");
@@ -267,11 +402,20 @@ impl LogindBridge {
         &mut self,
         loop_handle: &LoopHandle<'static, KansoState<B>>,
     ) {
+        self.shutting_down = true;
         self.cancel_sleep_fallback_timer(loop_handle);
+        self.cancel_caffeine_fallback_timer(loop_handle);
+        if let Some(tok) = self.monitor_restart_token.take() {
+            loop_handle.remove(tok);
+        }
+        if let Some(tok) = self.channel_token.take() {
+            loop_handle.remove(tok);
+        }
         self.cleanup_children();
     }
 
     fn cleanup_children(&mut self) {
+        self.shutting_down = true;
         kill_and_wait(&mut self.monitor_child);
         if let Some(handle) = self.monitor_thread.take() {
             let _ = handle.join();

@@ -1500,3 +1500,78 @@ fn compact_keybinds_validation_errors_and_source_attribution() {
         .iter()
         .any(|e| matches!(e, ConfigError::Schema { .. })));
 }
+
+#[cfg(unix)]
+#[test]
+fn watched_files_preserves_symlink_aliases_without_inflating_loaded_files() {
+    let dir = TempDir::new().unwrap();
+    let base = fs::canonicalize(dir.path()).unwrap();
+    let store = base.join("store");
+    let hm = base.join("hm");
+    fs::create_dir_all(store.join("v1")).unwrap();
+    fs::create_dir_all(hm.join("conf.d")).unwrap();
+
+    let real_glob_inc = write_file(&store, "v1/01-glob.toml", "[general]\ngap = 6\n");
+    let real_direct_inc = write_file(&store, "v1/direct.toml", "[general]\nworkspaces = 5\n");
+    let real_launcher = write_file(&store, "v1/launch.toml", "\"W-f\" = \"Foot\"\n");
+
+    let link_glob_inc = hm.join("conf.d/01-glob.toml");
+    let link_direct_inc = hm.join("direct.toml");
+    let link_launcher = hm.join("launch.toml");
+    std::os::unix::fs::symlink(&real_glob_inc, &link_glob_inc).unwrap();
+    std::os::unix::fs::symlink(&real_direct_inc, &link_direct_inc).unwrap();
+    std::os::unix::fs::symlink(&real_launcher, &link_launcher).unwrap();
+
+    let real_root = write_file(
+        &store,
+        "v1/config.toml",
+        &format!(
+            "include = [\"{}\", \"{}\"]\n\n[launcher]\nfile = \"{}\"\n",
+            hm.join("conf.d/*.toml").display(),
+            link_direct_inc.display(),
+            link_launcher.display()
+        ),
+    );
+    let link_root = hm.join("config.toml");
+    std::os::unix::fs::symlink(&real_root, &link_root).unwrap();
+
+    let validated = load_and_validate(&link_root).unwrap();
+
+    // `loaded_files` remains strictly 1 canonical entry per loaded TOML config file.
+    assert_eq!(validated.loaded_files.len(), 3);
+    assert!(validated.loaded_files.contains(&real_glob_inc));
+    assert!(validated.loaded_files.contains(&real_direct_inc));
+    assert!(validated.loaded_files.contains(&real_root));
+
+    // `watch_aliases` retains all pre-canonical symlink aliases (root, direct & glob includes, launcher).
+    assert_eq!(validated.watch_aliases.len(), 4);
+    for alias in [&link_root, &link_direct_inc, &link_glob_inc, &link_launcher] {
+        assert!(
+            validated.watch_aliases.contains(alias),
+            "missing watch alias `{}` in {:?}",
+            alias.display(),
+            validated.watch_aliases
+        );
+    }
+
+    // `watched_files()` includes the deduplicated union of canonical files, launcher_file, and aliases.
+    let watched = validated.watched_files();
+    assert_eq!(watched.len(), 8);
+    for expected in [
+        &real_root,
+        &real_direct_inc,
+        &real_glob_inc,
+        &real_launcher,
+        &link_root,
+        &link_direct_inc,
+        &link_glob_inc,
+        &link_launcher,
+    ] {
+        assert!(
+            watched.contains(expected),
+            "missing watched path `{}` in {:?}",
+            expected.display(),
+            watched
+        );
+    }
+}

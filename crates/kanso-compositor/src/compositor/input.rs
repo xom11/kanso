@@ -677,6 +677,9 @@ impl<B: BackendOps + 'static> KansoState<B> {
         let under = self
             .surface_under(target_pos)
             .map(|h| (h.target, h.surface_loc));
+        self.last_pointer_hover = under
+            .as_ref()
+            .map(|(target, surface_loc)| (target.0.id(), target_pos - *surface_loc));
         pointer.motion(
             self,
             under.clone(),
@@ -758,9 +761,25 @@ impl<B: BackendOps + 'static> KansoState<B> {
         }
         let pos = pointer.current_location();
         let under = self.surface_under(pos).map(|h| (h.target, h.surface_loc));
-        if under.is_none() && pointer.current_focus().is_none() {
+        let current_focus = pointer.current_focus();
+        let unchanged = match (&under, &current_focus) {
+            (None, None) => true,
+            (Some((target, surface_loc)), Some(cur)) if target == cur => {
+                let local = pos - *surface_loc;
+                self.last_pointer_hover.as_ref().is_some_and(|(id, prev)| {
+                    *id == target.0.id()
+                        && prev.x.to_bits() == local.x.to_bits()
+                        && prev.y.to_bits() == local.y.to_bits()
+                })
+            }
+            _ => false,
+        };
+        if unchanged {
             return;
         }
+        self.last_pointer_hover = under
+            .as_ref()
+            .map(|(target, surface_loc)| (target.0.id(), pos - *surface_loc));
         let serial = SERIAL_COUNTER.next_serial();
         let time = InputTime::now();
         pointer.motion(
@@ -808,6 +827,8 @@ impl<B: BackendOps + 'static> KansoState<B> {
                 if layer.cached_state().keyboard_interactivity == KeyboardInteractivity::OnDemand {
                     self.on_demand_layer_focus = Some(layer);
                 }
+                self.sync_wm_to_wayland();
+            } else if self.on_demand_layer_focus.take().is_some() {
                 self.sync_wm_to_wayland();
             }
             return;
@@ -877,6 +898,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
             window_id,
             initial_rect,
         };
+        self.last_pointer_hover = None;
         pointer.set_grab(self, grab, serial, Focus::Clear);
     }
 
@@ -911,6 +933,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
             edges,
             initial_rect,
         };
+        self.last_pointer_hover = None;
         pointer.set_grab(self, grab, serial, Focus::Clear);
     }
 }

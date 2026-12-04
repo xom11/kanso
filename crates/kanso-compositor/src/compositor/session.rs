@@ -32,10 +32,12 @@ impl SessionGuard {
             "import-environment".to_string(),
             "WAYLAND_DISPLAY".to_string(),
             "KANSO_SOCKET".to_string(),
-            "DISPLAY".to_string(),
             "XDG_CURRENT_DESKTOP".to_string(),
             "XDG_SESSION_TYPE".to_string(),
         ];
+        if x11_display.is_some() {
+            systemctl_args.push("DISPLAY".to_string());
+        }
 
         let mut import_vars = vec![
             format!("WAYLAND_DISPLAY={wayland_display}"),

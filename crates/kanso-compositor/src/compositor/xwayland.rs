@@ -1,8 +1,8 @@
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write as _};
+use std::io::{BufRead, BufReader, ErrorKind, Write as _};
 use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -11,9 +11,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kanso_config::XwaylandConfig;
+use nix::errno::Errno;
 use nix::sys::signal::{kill, Signal};
 use nix::unistd::Pid;
 use smithay::reexports::calloop::generic::Generic;
+use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::{Interest, LoopHandle, Mode, PostAction, RegistrationToken};
 use smithay::reexports::rustix::io::{fcntl_getfd, fcntl_setfd, FdFlags};
 use smithay::reexports::wayland_server::DisplayHandle;
@@ -58,6 +60,7 @@ impl Drop for ReservedX11Display {
 pub struct XwaylandSupervisor {
     reserved: Option<ReservedX11Display>,
     listener_tokens: Vec<RegistrationToken>,
+    backoff_timer: Option<RegistrationToken>,
     child: Option<Child>,
     recent_respawns: Vec<Instant>,
 }
@@ -119,6 +122,7 @@ impl XwaylandSupervisor {
         Some(Self {
             reserved: Some(reserved),
             listener_tokens,
+            backoff_timer: None,
             child: None,
             recent_respawns: Vec::new(),
         })
@@ -152,12 +156,15 @@ impl XwaylandSupervisor {
             return PostAction::Disable;
         }
 
-        if !self.is_child_running() {
-            let _ = self.spawn_with_rate_limit(cfg, display_handle);
+        if !self.is_child_running() && !self.spawn_with_rate_limit(cfg, display_handle) {
+            let delay = self
+                .rate_limit_remaining()
+                .unwrap_or_else(|| Duration::from_secs(1));
+            self.schedule_rearm_backoff(loop_handle, delay);
         }
 
-        // Keep listener sources disabled while xwayland-satellite owns accepting X11 connections;
-        // SIGCHLD `reap_and_rearm` will re-enable them if xwayland-satellite ever exits.
+        // Keep listener sources disabled while xwayland-satellite owns accepting X11 connections
+        // or while spawn backoff is active (`active_idx` is disabled by returning PostAction::Disable).
         PostAction::Disable
     }
 
@@ -188,11 +195,59 @@ impl XwaylandSupervisor {
         }
         self.child = None;
 
-        if !self.rate_limit_exhausted() {
-            for tok in &self.listener_tokens {
-                let _ = loop_handle.enable(tok);
-            }
+        self.rearm_listeners(loop_handle);
+    }
+
+    fn schedule_rearm_backoff<B: BackendOps + 'static>(
+        &mut self,
+        loop_handle: &LoopHandle<'static, KansoState<B>>,
+        delay: Duration,
+    ) {
+        if let Some(tok) = self.backoff_timer.take() {
+            loop_handle.remove(tok);
         }
+        if let Ok(tok) = loop_handle.insert_source(Timer::from_duration(delay), |_, _, state| {
+            if let Some(ref mut xw) = state.xwayland {
+                xw.backoff_timer = None;
+                xw.rearm_listeners(&state.handle);
+            }
+            TimeoutAction::Drop
+        }) {
+            self.backoff_timer = Some(tok);
+        }
+    }
+
+    fn rearm_listeners<B: BackendOps + 'static>(
+        &mut self,
+        loop_handle: &LoopHandle<'static, KansoState<B>>,
+    ) {
+        if self.child.is_some() {
+            return;
+        }
+        if let Some(delay) = self.rate_limit_remaining() {
+            self.schedule_rearm_backoff(loop_handle, delay);
+            return;
+        }
+        if let Some(tok) = self.backoff_timer.take() {
+            loop_handle.remove(tok);
+        }
+        for tok in &self.listener_tokens {
+            let _ = loop_handle.enable(tok);
+        }
+    }
+
+    fn rate_limit_remaining(&mut self) -> Option<Duration> {
+        let now = Instant::now();
+        self.recent_respawns
+            .retain(|ts| now.duration_since(*ts) < RESPAWN_WINDOW);
+        if self.recent_respawns.len() < MAX_RESPAWNS_IN_WINDOW {
+            return None;
+        }
+        self.recent_respawns.iter().min().map(|oldest| {
+            RESPAWN_WINDOW
+                .saturating_sub(now.duration_since(*oldest))
+                .saturating_add(Duration::from_millis(50))
+        })
     }
 
     fn is_child_running(&mut self) -> bool {
@@ -219,10 +274,7 @@ impl XwaylandSupervisor {
     }
 
     fn rate_limit_exhausted(&mut self) -> bool {
-        let now = Instant::now();
-        self.recent_respawns
-            .retain(|ts| now.duration_since(*ts) < RESPAWN_WINDOW);
-        self.recent_respawns.len() >= MAX_RESPAWNS_IN_WINDOW
+        self.rate_limit_remaining().is_some()
     }
 
     fn spawn_with_rate_limit(
@@ -357,6 +409,9 @@ impl XwaylandSupervisor {
         &mut self,
         loop_handle: &LoopHandle<'static, KansoState<B>>,
     ) {
+        if let Some(tok) = self.backoff_timer.take() {
+            loop_handle.remove(tok);
+        }
         for tok in self.listener_tokens.drain(..) {
             loop_handle.remove(tok);
         }
@@ -370,16 +425,25 @@ impl XwaylandSupervisor {
                 let _ = kill(Pid::from_raw(raw), Signal::SIGTERM);
             }
 
-            match child.try_wait() {
-                Ok(Some(_)) => {}
-                _ => {
-                    std::thread::sleep(Duration::from_millis(50));
-                    match child.try_wait() {
-                        Ok(Some(_)) => {}
-                        _ => {
+            let deadline = Instant::now() + Duration::from_millis(50);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) => {
+                        let now = Instant::now();
+                        if now >= deadline {
                             let _ = child.kill();
                             let _ = child.wait();
+                            break;
                         }
+                        let step =
+                            Duration::from_millis(5).min(deadline.saturating_duration_since(now));
+                        std::thread::sleep(step);
+                    }
+                    Err(_) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
                     }
                 }
             }
@@ -443,6 +507,60 @@ fn try_create_x11_lockfile(lock_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn try_reclaim_stale_x11_display(lock_path: &Path, fs_socket_path: &Path) -> bool {
+    let Ok(lock_meta) = fs::symlink_metadata(lock_path) else {
+        return false;
+    };
+    if lock_meta.file_type().is_symlink()
+        || !lock_meta.file_type().is_file()
+        || lock_meta.len() > 128
+    {
+        return false;
+    }
+    let Ok(body) = fs::read_to_string(lock_path) else {
+        return false;
+    };
+    let Ok(pid) = body.trim().parse::<i32>() else {
+        return false;
+    };
+    if pid <= 0 {
+        return false;
+    }
+
+    match kill(Pid::from_raw(pid), None) {
+        Err(Errno::ESRCH) => {}
+        Ok(()) | Err(Errno::EPERM) | Err(_) => return false,
+    }
+
+    let socket_present = match fs::symlink_metadata(fs_socket_path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => false,
+        Ok(sock_meta) => {
+            if sock_meta.file_type().is_symlink() || !sock_meta.file_type().is_socket() {
+                return false;
+            }
+            match UnixStream::connect(fs_socket_path) {
+                Ok(_) => return false,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        ErrorKind::ConnectionRefused | ErrorKind::NotFound
+                    ) =>
+                {
+                    true
+                }
+                Err(_) => return false,
+            }
+        }
+        Err(_) => return false,
+    };
+
+    if socket_present {
+        let _ = fs::remove_file(fs_socket_path);
+    }
+    let _ = fs::remove_file(lock_path);
+    true
+}
+
 fn reserve_x11_display_in(
     base_tmp: &Path,
     socket_dir: &Path,
@@ -457,7 +575,11 @@ fn reserve_x11_display_in(
     for n in range {
         let lock_path = base_tmp.join(format!(".X{n}-lock"));
         let fs_socket_path = socket_dir.join(format!("X{n}"));
-        if fs_socket_path.exists() {
+        let _ = try_reclaim_stale_x11_display(&lock_path, &fs_socket_path);
+        if !matches!(
+            fs::symlink_metadata(&fs_socket_path),
+            Err(err) if err.kind() == ErrorKind::NotFound
+        ) {
             continue;
         }
         if try_create_x11_lockfile(&lock_path).is_err() {
@@ -548,8 +670,12 @@ mod tests {
         let tmp = TestTempDir::new("kanso-x11-");
         let sock_dir = tmp.path().join(".X11-unix");
 
-        // Pre-occupy display :0 with an existing lockfile.
-        fs::write(tmp.path().join(".X0-lock"), "     12345\n").unwrap();
+        // Pre-occupy display :0 with a live PID lockfile.
+        fs::write(
+            tmp.path().join(".X0-lock"),
+            format!("{:10}\n", std::process::id()),
+        )
+        .unwrap();
 
         let first = reserve_x11_display_in(tmp.path(), &sock_dir, 0..=4, false).unwrap();
         assert_eq!(first.display, ":1");
@@ -570,18 +696,106 @@ mod tests {
         assert!(!sock_dir.join("X2").exists());
     }
 
+    fn dead_pid_for_test() -> i32 {
+        let mut child = Command::new("sh")
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let _ = child.wait();
+        assert_eq!(kill(Pid::from_raw(pid), None), Err(Errno::ESRCH));
+        pid
+    }
+
+    #[test]
+    fn reserve_x11_display_reclaims_dead_locks_and_respects_symlinks_and_live_pids() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TestTempDir::new("kanso-x11-reclaim-");
+        let sock_dir = tmp.path().join(".X11-unix");
+        fs::create_dir_all(&sock_dir).unwrap();
+        let dead_pid = dead_pid_for_test();
+
+        // :0 has a symlink lockfile -> must never be unlinked or reclaimed.
+        let victim = tmp.path().join("victim");
+        fs::write(&victim, format!("{:10}\n", dead_pid)).unwrap();
+        symlink(&victim, tmp.path().join(".X0-lock")).unwrap();
+
+        // :1 has a dead PID lockfile AND a symlink at socket path -> must never be reclaimed.
+        fs::write(tmp.path().join(".X1-lock"), format!("{:10}\n", dead_pid)).unwrap();
+        symlink(&victim, sock_dir.join("X1")).unwrap();
+
+        // :2 has a live PID lockfile -> must never be reclaimed.
+        fs::write(
+            tmp.path().join(".X2-lock"),
+            format!("{:10}\n", std::process::id()),
+        )
+        .unwrap();
+
+        // :3 has a dead PID lockfile AND an unbound stale socket -> MUST be reclaimed!
+        fs::write(tmp.path().join(".X3-lock"), format!("{:10}\n", dead_pid)).unwrap();
+        {
+            let stale_listener = UnixListener::bind(sock_dir.join("X3")).unwrap();
+            drop(stale_listener);
+        }
+
+        let reserved = reserve_x11_display_in(tmp.path(), &sock_dir, 0..=4, false).unwrap();
+        assert_eq!(reserved.display, ":3");
+        assert!(fs::symlink_metadata(tmp.path().join(".X0-lock"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(fs::symlink_metadata(sock_dir.join("X1"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            fs::read_to_string(&victim).unwrap().trim(),
+            dead_pid.to_string()
+        );
+    }
+
     #[test]
     fn socket_activation_respects_respawn_backoff() {
         let mut sup = XwaylandSupervisor {
             reserved: None,
             listener_tokens: Vec::new(),
+            backoff_timer: None,
             child: None,
             recent_respawns: Vec::new(),
         };
         for _ in 0..MAX_RESPAWNS_IN_WINDOW {
             assert!(!sup.rate_limit_exhausted());
+            assert!(sup.rate_limit_remaining().is_none());
             sup.recent_respawns.push(Instant::now());
         }
         assert!(sup.rate_limit_exhausted());
+        let rem = sup
+            .rate_limit_remaining()
+            .expect("remaining backoff duration");
+        assert!(rem > Duration::ZERO && rem <= RESPAWN_WINDOW + Duration::from_millis(50));
+
+        // Failed spawn on socket activation must schedule backoff_timer instead of permanent deadlock.
+        let event_loop: smithay::reexports::calloop::EventLoop<
+            'static,
+            KansoState<crate::compositor::backend::headless::HeadlessBackend>,
+        > = smithay::reexports::calloop::EventLoop::try_new().unwrap();
+        let display: smithay::reexports::wayland_server::Display<
+            KansoState<crate::compositor::backend::headless::HeadlessBackend>,
+        > = smithay::reexports::wayland_server::Display::new().unwrap();
+        let mut dh = display.handle();
+        let cfg = XwaylandConfig {
+            enabled: true,
+            satellite: true,
+            binary: "/nonexistent/xwayland-satellite".to_string(),
+        };
+        let action = sup.on_socket_ready(0, &cfg, &mut dh, &event_loop.handle());
+        assert!(matches!(action, PostAction::Disable));
+        assert!(sup.backoff_timer.is_some());
+        sup.shutdown_sources(&event_loop.handle());
+        assert!(sup.backoff_timer.is_none());
     }
 }

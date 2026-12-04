@@ -45,6 +45,8 @@ pub enum PowerEvent {
     },
     /// User toggled manual caffeine (idle inhibitor) mode.
     ToggleCaffeine,
+    /// Explicit DPMS power state override (for example via IPC), bypassing idle inhibition.
+    ForceDpms(bool),
 }
 
 /// Side-effect actions emitted by [`PowerStateMachine::handle`] for the compositor backend.
@@ -257,6 +259,25 @@ impl PowerStateMachine {
                 self.caffeine = !self.caffeine;
                 vec![PowerAction::NotifyIdleInhibited(self.is_idle_inhibited())]
             }
+            PowerEvent::ForceDpms(enabled) => match (self.state, enabled) {
+                (PowerState::Active, false) => {
+                    self.state = PowerState::Blanked;
+                    vec![PowerAction::SetDpms(false)]
+                }
+                (PowerState::Locked, false) => {
+                    self.state = PowerState::LockedAndBlanked;
+                    vec![PowerAction::SetDpms(false)]
+                }
+                (PowerState::Blanked, true) => {
+                    self.state = PowerState::Active;
+                    vec![PowerAction::SetDpms(true)]
+                }
+                (PowerState::LockedAndBlanked, true) => {
+                    self.state = PowerState::Locked;
+                    vec![PowerAction::SetDpms(true)]
+                }
+                _ => Vec::new(),
+            },
         }
     }
 }
@@ -491,5 +512,49 @@ mod tests {
             vec![PowerAction::SetDpms(true)]
         );
         assert_eq!(pm.state(), PowerState::Active);
+    }
+
+    #[test]
+    fn force_dpms_overrides_caffeine_and_external_inhibit_and_is_idempotent() {
+        let mut pm = PowerStateMachine::new();
+        pm.handle(PowerEvent::ToggleCaffeine);
+        pm.set_external_idle_inhibited(true);
+        assert!(pm.is_idle_inhibited());
+
+        // IdleBlankTimeout is suppressed, but ForceDpms(false) blanks Active -> Blanked.
+        assert!(pm.handle(PowerEvent::IdleBlankTimeout).is_empty());
+        assert_eq!(
+            pm.handle(PowerEvent::ForceDpms(false)),
+            vec![PowerAction::SetDpms(false)]
+        );
+        assert_eq!(pm.state(), PowerState::Blanked);
+        assert!(!pm.is_dpms_on());
+        assert!(pm.handle(PowerEvent::ForceDpms(false)).is_empty());
+
+        // ForceDpms(true) wakes Blanked -> Active regardless of inhibition.
+        assert_eq!(
+            pm.handle(PowerEvent::ForceDpms(true)),
+            vec![PowerAction::SetDpms(true)]
+        );
+        assert_eq!(pm.state(), PowerState::Active);
+        assert!(pm.is_dpms_on());
+        assert!(pm.handle(PowerEvent::ForceDpms(true)).is_empty());
+
+        // Locked <-> LockedAndBlanked transitions under inhibition.
+        pm.handle(PowerEvent::SessionLocked);
+        assert_eq!(pm.state(), PowerState::Locked);
+        assert_eq!(
+            pm.handle(PowerEvent::ForceDpms(false)),
+            vec![PowerAction::SetDpms(false)]
+        );
+        assert_eq!(pm.state(), PowerState::LockedAndBlanked);
+        assert!(pm.handle(PowerEvent::ForceDpms(false)).is_empty());
+
+        assert_eq!(
+            pm.handle(PowerEvent::ForceDpms(true)),
+            vec![PowerAction::SetDpms(true)]
+        );
+        assert_eq!(pm.state(), PowerState::Locked);
+        assert!(pm.handle(PowerEvent::ForceDpms(true)).is_empty());
     }
 }

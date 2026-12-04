@@ -518,16 +518,17 @@ pub fn has_eligible_frame_callbacks(
     false
 }
 
-/// Send pending `wl_surface.frame` callbacks on `output` without mutating scanout output state.
-pub fn send_pending_frame_callbacks_output(
+fn send_frame_callbacks_output_with<F>(
     locked: bool,
     outputs: &[ManagedOutput],
     space: &Space<Window>,
     output: &Output,
     time: Duration,
-) {
-    let throttle = Some(Duration::from_secs(1));
-
+    throttle: Option<Duration>,
+    primary_scan_out_output: F,
+) where
+    F: FnMut(&WlSurface, &SurfaceData) -> Option<Output> + Copy,
+{
     if locked {
         if let Some(mo) = outputs.iter().find(|o| &o.output == output) {
             if let Some(ref lock_surface) = mo.lock_surface {
@@ -536,7 +537,7 @@ pub fn send_pending_frame_callbacks_output(
                     output,
                     time,
                     throttle,
-                    surface_primary_scanout_output,
+                    primary_scan_out_output,
                 );
             }
         }
@@ -545,14 +546,46 @@ pub fn send_pending_frame_callbacks_output(
 
     for window in space.elements() {
         if space.outputs_for_element(window).contains(output) {
-            window.send_frame(output, time, throttle, surface_primary_scanout_output);
+            window.send_frame(output, time, throttle, primary_scan_out_output);
         }
     }
 
     let map = layer_map_for_output(output);
     for layer in map.layers() {
-        layer.send_frame(output, time, throttle, surface_primary_scanout_output);
+        layer.send_frame(output, time, throttle, primary_scan_out_output);
     }
+}
+
+/// Send pending `wl_surface.frame` callbacks on `output` without mutating scanout output state.
+pub fn send_pending_frame_callbacks_output(
+    locked: bool,
+    outputs: &[ManagedOutput],
+    space: &Space<Window>,
+    output: &Output,
+    time: Duration,
+) {
+    send_frame_callbacks_output_with(
+        locked,
+        outputs,
+        space,
+        output,
+        time,
+        Some(Duration::from_secs(1)),
+        surface_primary_scanout_output,
+    );
+}
+
+/// Send pending `wl_surface.frame` callbacks on a headless `output` without scanout throttling.
+pub fn send_headless_frame_callbacks_output(
+    locked: bool,
+    outputs: &[ManagedOutput],
+    space: &Space<Window>,
+    output: &Output,
+    time: Duration,
+) {
+    send_frame_callbacks_output_with(locked, outputs, space, output, time, None, |_, _| {
+        Some(output.clone())
+    });
 }
 
 /// Update primary scanout outputs and send `wl_surface.frame` callbacks on `output`.

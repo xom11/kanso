@@ -1,29 +1,184 @@
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::{HashMap, VecDeque};
 use std::env;
+use std::fmt;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use kanso_ipc::{
     decode_line, encode_line, fallback_runtime_dir, Event, Request, Response, MAX_MESSAGE_BYTES,
 };
 use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
 use nix::unistd::Uid;
-use smithay::reexports::calloop::{generic::Generic, Interest, LoopHandle, Mode, PostAction};
+use smithay::reexports::calloop::generic::{Generic, NoIoDrop};
+use smithay::reexports::calloop::{
+    EventSource, Interest, LoopHandle, Mode, Poll, PostAction, Readiness, Token, TokenFactory,
+};
 use tracing::{debug, info, warn};
 
 use super::backend::BackendOps;
 use super::state::KansoState;
 
 const MAX_IPC_CLIENTS: usize = 64;
+const MAX_IPC_WRITE_QUEUE_BYTES: usize = 4 * MAX_MESSAGE_BYTES;
 
-#[derive(Debug)]
+struct IpcClientSource {
+    inner: Generic<UnixStream>,
+    want_write: Rc<Cell<bool>>,
+}
+
+impl IpcClientSource {
+    fn new(stream: UnixStream, want_write: Rc<Cell<bool>>) -> Self {
+        let interest = if want_write.get() {
+            Interest::BOTH
+        } else {
+            Interest::READ
+        };
+        Self {
+            inner: Generic::new(stream, interest, Mode::Level),
+            want_write,
+        }
+    }
+
+    fn sync_interest(&mut self) {
+        self.inner.interest = if self.want_write.get() {
+            Interest::BOTH
+        } else {
+            Interest::READ
+        };
+    }
+}
+
+impl EventSource for IpcClientSource {
+    type Event = Readiness;
+    type Metadata = NoIoDrop<UnixStream>;
+    type Ret = std::io::Result<PostAction>;
+    type Error = std::io::Error;
+
+    fn process_events<F>(
+        &mut self,
+        readiness: Readiness,
+        token: Token,
+        callback: F,
+    ) -> std::io::Result<PostAction>
+    where
+        F: FnMut(Self::Event, &mut Self::Metadata) -> Self::Ret,
+    {
+        let before = self.want_write.get();
+        let mut action = self.inner.process_events(readiness, token, callback)?;
+        let after = self.want_write.get();
+        if before != after && matches!(action, PostAction::Continue) {
+            action = PostAction::Reregister;
+        }
+        Ok(action)
+    }
+
+    fn register(
+        &mut self,
+        poll: &mut Poll,
+        token_factory: &mut TokenFactory,
+    ) -> smithay::reexports::calloop::Result<()> {
+        self.sync_interest();
+        self.inner.register(poll, token_factory)
+    }
+
+    fn reregister(
+        &mut self,
+        poll: &mut Poll,
+        token_factory: &mut TokenFactory,
+    ) -> smithay::reexports::calloop::Result<()> {
+        self.sync_interest();
+        self.inner.reregister(poll, token_factory)
+    }
+
+    fn unregister(&mut self, poll: &mut Poll) -> smithay::reexports::calloop::Result<()> {
+        self.inner.unregister(poll)
+    }
+}
+
 struct IpcClientWriter {
     stream: UnixStream,
     subscribed: bool,
+    pending_write: VecDeque<u8>,
+    want_write: Rc<Cell<bool>>,
+    update_interest: Box<dyn Fn()>,
+}
+
+impl fmt::Debug for IpcClientWriter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IpcClientWriter")
+            .field("subscribed", &self.subscribed)
+            .field("pending_write_len", &self.pending_write.len())
+            .field("want_write", &self.want_write.get())
+            .finish_non_exhaustive()
+    }
+}
+
+impl IpcClientWriter {
+    fn enqueue_bytes(&mut self, bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return true;
+        }
+        let suffix = if self.pending_write.is_empty() {
+            match write_nonblocking_partial(&mut self.stream, bytes) {
+                Ok(written) if written >= bytes.len() => return true,
+                Ok(written) => &bytes[written..],
+                Err(err) => {
+                    debug!(error = %err, "IPC client write error");
+                    return false;
+                }
+            }
+        } else {
+            bytes
+        };
+
+        if self.pending_write.len().saturating_add(suffix.len()) > MAX_IPC_WRITE_QUEUE_BYTES {
+            warn!(
+                queued = self.pending_write.len(),
+                incoming = suffix.len(),
+                max = MAX_IPC_WRITE_QUEUE_BYTES,
+                "IPC client write queue exceeded limit; dropping slow client"
+            );
+            return false;
+        }
+
+        self.pending_write.extend(suffix);
+        if !self.want_write.get() {
+            self.want_write.set(true);
+            (self.update_interest)();
+        }
+        true
+    }
+
+    fn flush_pending(&mut self) -> bool {
+        while !self.pending_write.is_empty() {
+            let (head, _) = self.pending_write.as_slices();
+            let head_len = head.len();
+            match write_nonblocking_partial(&mut self.stream, head) {
+                Ok(0) => break,
+                Ok(n) => {
+                    self.pending_write.drain(..n);
+                    if n < head_len {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    debug!(error = %err, "IPC client buffered write error");
+                    return false;
+                }
+            }
+        }
+        if self.pending_write.is_empty() && self.want_write.get() {
+            self.want_write.set(false);
+            (self.update_interest)();
+        }
+        true
+    }
 }
 
 impl Drop for IpcClientWriter {
@@ -85,7 +240,7 @@ impl IpcServerState {
         let Some(client) = self.clients.get_mut(&client_id) else {
             return false;
         };
-        if write_nonblocking(&mut client.stream, line.as_bytes()).is_err() {
+        if !client.enqueue_bytes(line.as_bytes()) {
             self.clients.remove(&client_id);
             return false;
         }
@@ -103,7 +258,7 @@ impl IpcServerState {
             if !client.subscribed {
                 continue;
             }
-            if write_nonblocking(&mut client.stream, bytes).is_err() {
+            if !client.enqueue_bytes(bytes) {
                 dead.push(id);
             }
         }
@@ -112,17 +267,36 @@ impl IpcServerState {
         }
     }
 
-    fn allocate_client(&mut self, stream: UnixStream) -> u64 {
+    fn flush_client_writes(&mut self, client_id: u64) -> bool {
+        let Some(client) = self.clients.get_mut(&client_id) else {
+            return false;
+        };
+        client.flush_pending()
+    }
+
+    fn reserve_client_id(&mut self) -> u64 {
         let id = self.next_client_id;
         self.next_client_id = self.next_client_id.saturating_add(1);
+        id
+    }
+
+    fn insert_client(
+        &mut self,
+        id: u64,
+        stream: UnixStream,
+        want_write: Rc<Cell<bool>>,
+        update_interest: Box<dyn Fn()>,
+    ) {
         self.clients.insert(
             id,
             IpcClientWriter {
                 stream,
                 subscribed: false,
+                pending_write: VecDeque::new(),
+                want_write,
+                update_interest,
             },
         );
-        id
     }
 
     fn remove_client(&mut self, id: u64) {
@@ -351,20 +525,35 @@ fn accept_pending_clients<B: BackendOps + 'static>(
                     warn!("failed cloning accepted IPC stream");
                     continue;
                 };
-                let client_id = state.ipc.allocate_client(writer_clone);
+                let client_id = state.ipc.reserve_client_id();
+                let want_write = Rc::new(Cell::new(false));
                 let mut read_buf: Vec<u8> = Vec::new();
-                let source = Generic::new(stream, Interest::READ, Mode::Level);
+                let source = IpcClientSource::new(stream, Rc::clone(&want_write));
                 let handle = state.handle.clone();
-                if let Err(err) = handle.insert_source(source, move |_, stream, state| {
-                    Ok(handle_client_readable(
+                match handle.insert_source(source, move |readiness, stream, state| {
+                    Ok(handle_client_events(
                         client_id,
+                        readiness,
                         stream,
                         &mut read_buf,
                         state,
                     ))
                 }) {
-                    warn!(error = %err, "failed inserting IPC client source");
-                    state.ipc.remove_client(client_id);
+                    Ok(token) => {
+                        let loop_h = handle.clone();
+                        let update_interest: Box<dyn Fn()> = Box::new(move || {
+                            let _ = loop_h.update(&token);
+                        });
+                        state.ipc.insert_client(
+                            client_id,
+                            writer_clone,
+                            want_write,
+                            update_interest,
+                        );
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "failed inserting IPC client source");
+                    }
                 }
             }
             Err(err) if err.kind() == ErrorKind::WouldBlock => break,
@@ -375,6 +564,26 @@ fn accept_pending_clients<B: BackendOps + 'static>(
             }
         }
     }
+}
+
+fn handle_client_events<B: BackendOps + 'static>(
+    client_id: u64,
+    readiness: Readiness,
+    stream: &UnixStream,
+    read_buf: &mut Vec<u8>,
+    state: &mut KansoState<B>,
+) -> PostAction {
+    if !state.ipc.has_client(client_id) {
+        return PostAction::Remove;
+    }
+    if readiness.writable && !state.ipc.flush_client_writes(client_id) {
+        state.ipc.remove_client(client_id);
+        return PostAction::Remove;
+    }
+    if readiness.readable || readiness.error {
+        return handle_client_readable(client_id, stream, read_buf, state);
+    }
+    PostAction::Continue
 }
 
 fn handle_client_readable<B: BackendOps + 'static>(
@@ -482,9 +691,10 @@ fn process_raw_ipc_line<B: BackendOps + 'static>(
     state.ipc.send_response(client_id, &response)
 }
 
-fn write_nonblocking(stream: &mut UnixStream, mut data: &[u8]) -> std::io::Result<()> {
-    while !data.is_empty() {
-        match stream.write(data) {
+fn write_nonblocking_partial(stream: &mut UnixStream, data: &[u8]) -> std::io::Result<usize> {
+    let mut written = 0usize;
+    while written < data.len() {
+        match stream.write(&data[written..]) {
             Ok(0) => {
                 return Err(std::io::Error::new(
                     ErrorKind::WriteZero,
@@ -492,13 +702,14 @@ fn write_nonblocking(stream: &mut UnixStream, mut data: &[u8]) -> std::io::Resul
                 ));
             }
             Ok(n) => {
-                data = &data[n..];
+                written += n;
             }
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == ErrorKind::WouldBlock => return Ok(written),
             Err(err) => return Err(err),
         }
     }
-    Ok(())
+    Ok(written)
 }
 
 #[cfg(test)]
@@ -594,8 +805,8 @@ mod tests {
         let mut saw_would_block = false;
         let start = Instant::now();
         for _ in 0..128 {
-            if let Err(err) = write_nonblocking(&mut writer, &payload) {
-                if err.kind() == ErrorKind::WouldBlock {
+            if let Ok(written) = write_nonblocking_partial(&mut writer, &payload) {
+                if written < payload.len() {
                     saw_would_block = true;
                     break;
                 }
@@ -608,7 +819,107 @@ mod tests {
         );
         assert!(
             elapsed < std::time::Duration::from_millis(50),
-            "write_nonblocking should not sleep/block on WouldBlock (took {elapsed:?})"
+            "write_nonblocking_partial should not sleep/block on WouldBlock (took {elapsed:?})"
         );
+    }
+
+    #[test]
+    fn ipc_client_write_queue_buffers_would_block_preserves_order_and_enforces_bound() {
+        use std::time::Duration;
+
+        let (server_stream, mut client_stream) = UnixStream::pair().unwrap();
+        server_stream.set_nonblocking(true).unwrap();
+        client_stream.set_nonblocking(true).unwrap();
+        let writer_clone = server_stream.try_clone().unwrap();
+
+        let mut event_loop: smithay::reexports::calloop::EventLoop<'static, IpcClientWriter> =
+            smithay::reexports::calloop::EventLoop::try_new().unwrap();
+        let want_write = Rc::new(Cell::new(false));
+        let source = IpcClientSource::new(server_stream, Rc::clone(&want_write));
+        let token = event_loop
+            .handle()
+            .insert_source(source, |readiness, _, writer| {
+                if readiness.writable {
+                    assert!(writer.flush_pending());
+                }
+                Ok(PostAction::Continue)
+            })
+            .unwrap();
+        let loop_h = event_loop.handle();
+        let mut writer = IpcClientWriter {
+            stream: writer_clone,
+            subscribed: true,
+            pending_write: VecDeque::new(),
+            want_write: Rc::clone(&want_write),
+            update_interest: Box::new(move || {
+                let _ = loop_h.update(&token);
+            }),
+        };
+
+        let mut expected = Vec::new();
+        for idx in 0..256u32 {
+            let mut frame = format!("FRAME-{idx:04}:").into_bytes();
+            frame.resize(4096, b'0' + (idx % 10) as u8);
+            frame.push(b'\n');
+            expected.extend_from_slice(&frame);
+            assert!(writer.enqueue_bytes(&frame));
+            if !writer.pending_write.is_empty() {
+                break;
+            }
+        }
+        assert!(
+            !writer.pending_write.is_empty(),
+            "expected socket buffer saturation to queue remaining suffix"
+        );
+        assert!(writer.want_write.get());
+
+        // Subsequent frames while queued must preserve strict FIFO byte ordering.
+        for tag in ["TAIL-A", "TAIL-B", "TAIL-C"] {
+            let frame = format!("{tag}:{}\n", "Z".repeat(2048)).into_bytes();
+            expected.extend_from_slice(&frame);
+            assert!(writer.enqueue_bytes(&frame));
+        }
+
+        let mut received = Vec::new();
+        let mut buf = [0u8; 8192];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            loop {
+                match client_stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => received.extend_from_slice(&buf[..n]),
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                    Err(err) => panic!("unexpected client read error: {err}"),
+                }
+            }
+            if writer.pending_write.is_empty() && received.len() == expected.len() {
+                break;
+            }
+            event_loop
+                .dispatch(Some(Duration::from_millis(5)), &mut writer)
+                .unwrap();
+        }
+
+        assert_eq!(received, expected);
+        assert!(writer.pending_write.is_empty());
+        assert!(!writer.want_write.get());
+
+        // Re-saturate the kernel send buffer so subsequent bytes hit `pending_write`,
+        // then verify overflowing `MAX_IPC_WRITE_QUEUE_BYTES` returns `false` atomically.
+        for _ in 0..1024 {
+            assert!(writer.enqueue_bytes(&[b's'; 8192]));
+            if !writer.pending_write.is_empty() {
+                break;
+            }
+        }
+        assert!(
+            !writer.pending_write.is_empty(),
+            "expected kernel socket buffer saturation before testing queue overflow"
+        );
+        let prev_queued = writer.pending_write.len();
+        let over_budget = MAX_IPC_WRITE_QUEUE_BYTES - prev_queued + 1;
+        assert!(!writer.enqueue_bytes(&vec![b'q'; over_budget]));
+        assert!(!writer.enqueue_bytes(&vec![b'q'; MAX_IPC_WRITE_QUEUE_BYTES + 1]));
+        assert_eq!(writer.pending_write.len(), prev_queued);
     }
 }

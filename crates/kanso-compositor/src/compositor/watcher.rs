@@ -89,6 +89,11 @@ fn normalize_paths(files: &[PathBuf]) -> HashSet<PathBuf> {
         if let Ok(canon) = std::fs::canonicalize(f) {
             set.insert(canon);
         }
+        if let (Some(parent), Some(name)) = (f.parent(), f.file_name()) {
+            if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+                set.insert(canon_parent.join(name));
+            }
+        }
     }
     set
 }

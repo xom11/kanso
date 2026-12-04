@@ -243,11 +243,49 @@ impl StackingManager {
 
     /// Atomically compiles all `rules` and replaces the existing rule set on success.
     pub fn set_rules(&mut self, rules: Vec<WindowRuleSpec>) -> Result<(), CoreError> {
-        let mut compiled = Vec::with_capacity(rules.len());
-        for rule in rules {
-            compiled.push(CompiledWindowRule::compile(rule, self.workspace_count)?);
-        }
+        self.rules = compile_rules(rules, self.workspace_count)?;
+        Ok(())
+    }
+
+    /// Atomically validates `rules` against `workspace_count` (clamped to `>= 1`),
+    /// updates workspace count and rules, migrates windows on removed workspaces
+    /// to `WorkspaceId(new_count)`, and clamps `active_workspace`.
+    pub fn set_workspaces_and_rules(
+        &mut self,
+        workspace_count: u8,
+        rules: Vec<WindowRuleSpec>,
+    ) -> Result<(), CoreError> {
+        let new_count = workspace_count.max(1);
+        let compiled = compile_rules(rules, new_count)?;
+
+        self.workspace_count = new_count;
         self.rules = compiled;
+
+        let migrated_any = self.windows.values().any(|w| w.workspace.get() > new_count);
+        if new_count < self.active_workspace.get() || migrated_any {
+            self.cycle_session = None;
+        }
+
+        let target_ws = WorkspaceId(new_count);
+        for w in self.windows.values_mut() {
+            if w.workspace.get() > new_count {
+                w.workspace = target_ws;
+            }
+        }
+
+        if self.active_workspace.get() > new_count {
+            self.active_workspace = target_ws;
+            self.focus_top_mru_on_active_workspace();
+        } else {
+            let focus_valid = self.focused.is_some_and(|fid| {
+                self.windows
+                    .get(&fid)
+                    .is_some_and(|w| !w.minimized && w.workspace == self.active_workspace)
+            });
+            if !focus_valid {
+                self.focus_top_mru_on_active_workspace();
+            }
+        }
         Ok(())
     }
 
@@ -1135,6 +1173,17 @@ impl StackingManager {
     }
 }
 
+fn compile_rules(
+    rules: Vec<WindowRuleSpec>,
+    max_workspaces: u8,
+) -> Result<Vec<CompiledWindowRule>, CoreError> {
+    let mut compiled = Vec::with_capacity(rules.len());
+    for rule in rules {
+        compiled.push(CompiledWindowRule::compile(rule, max_workspaces)?);
+    }
+    Ok(compiled)
+}
+
 fn validate_workspace(ws: WorkspaceId, max: u8) -> Result<(), CoreError> {
     let raw = ws.get();
     if raw >= 1 && raw <= max {
@@ -1899,5 +1948,68 @@ mod tests {
         wm.resize_window(float_id, LogicalRect::new(85.0, 120.0, 720.0, 480.0))
             .unwrap();
         assert_eq!(wm.sync_client_size(float_id, 800.0, 600.0), Ok(false));
+    }
+
+    #[test]
+    fn set_workspaces_and_rules_grows_shrinks_migrates_and_is_atomic() {
+        let mut wm = StackingManager::new(4, 0);
+        let w1 = wm.add_window("term", "W1", rect_100(0.0, 0.0), out("eDP-1"), wa());
+        let w4 = wm.add_window("term", "W4", rect_100(10.0, 10.0), out("eDP-1"), wa());
+        wm.send_to_workspace(w4, WorkspaceId(4), true).unwrap();
+        assert_eq!(wm.active_workspace(), WorkspaceId(4));
+        assert_eq!(wm.focused_window(), Some(w4));
+
+        // Grow 4 -> 6 with a rule targeting workspace 6.
+        let rule_ws6 = WindowRuleSpec {
+            app_id_regex: Some("^browser$".to_string()),
+            workspace: Some(WorkspaceId(6)),
+            ..Default::default()
+        };
+        wm.set_workspaces_and_rules(6, vec![rule_ws6.clone()])
+            .unwrap();
+        assert_eq!(wm.workspace_count(), 6);
+        assert_eq!(wm.rules().len(), 1);
+        let browser = wm.add_window("browser", "Web", rect_100(0.0, 0.0), out("eDP-1"), wa());
+        assert_eq!(wm.window(browser).unwrap().workspace, WorkspaceId(6));
+        wm.switch_workspace(WorkspaceId(6)).unwrap();
+        assert_eq!(wm.active_workspace(), WorkspaceId(6));
+        assert_eq!(wm.focused_window(), Some(browser));
+
+        // Invalid rule (workspace 5 when shrinking to 3) must reject atomically without mutating state.
+        let invalid_rule = WindowRuleSpec {
+            app_id_regex: Some("^chat$".to_string()),
+            workspace: Some(WorkspaceId(5)),
+            ..Default::default()
+        };
+        let err = wm
+            .set_workspaces_and_rules(3, vec![invalid_rule])
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            CoreError::InvalidWorkspace {
+                id: WorkspaceId(5),
+                max: 3
+            }
+        ));
+        assert_eq!(wm.workspace_count(), 6);
+        assert_eq!(wm.active_workspace(), WorkspaceId(6));
+        assert_eq!(wm.window(w4).unwrap().workspace, WorkspaceId(4));
+        assert_eq!(wm.window(browser).unwrap().workspace, WorkspaceId(6));
+        assert_eq!(wm.rules().len(), 1);
+
+        // Shrink 6 -> 2: migrates w4 and browser onto WorkspaceId(2) and clamps active_workspace.
+        let rule_ws2 = WindowRuleSpec {
+            app_id_regex: Some("^notes$".to_string()),
+            workspace: Some(WorkspaceId(2)),
+            ..Default::default()
+        };
+        wm.set_workspaces_and_rules(2, vec![rule_ws2]).unwrap();
+        assert_eq!(wm.workspace_count(), 2);
+        assert_eq!(wm.active_workspace(), WorkspaceId(2));
+        assert_eq!(wm.window(w1).unwrap().workspace, WorkspaceId(1));
+        assert_eq!(wm.window(w4).unwrap().workspace, WorkspaceId(2));
+        assert_eq!(wm.window(browser).unwrap().workspace, WorkspaceId(2));
+        assert_eq!(wm.focused_window(), Some(browser));
+        assert_eq!(wm.rules().len(), 1);
     }
 }
