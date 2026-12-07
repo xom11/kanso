@@ -296,6 +296,11 @@ impl<B: BackendOps + 'static> KansoState<B> {
         }
 
         let now_locked = self.power.is_locked();
+        if was_locked && !now_locked && self.wants_sleep_delay_lock() {
+            if let Some(ref mut logind) = self.logind {
+                logind.acquire_delay_lock();
+            }
+        }
         if was_locked != now_locked {
             self.ipc
                 .broadcast_event(&Event::LockStateChanged { locked: now_locked });

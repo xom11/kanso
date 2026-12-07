@@ -568,13 +568,21 @@ impl<B: BackendOps + 'static> KansoState<B> {
             InputEvent::SwitchToggle { event } => {
                 if let Some(Switch::Lid) = event.switch() {
                     let closed = event.state() == SwitchState::On;
-                    if self.lid_closed != closed {
-                        self.lid_closed = closed;
-                        self.recompute_output_layout();
-                    }
+                    self.handle_lid_switch(closed);
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Update lid-switch state, recompute output layout, and wake displays when the lid opens.
+    pub(crate) fn handle_lid_switch(&mut self, closed: bool) {
+        if self.lid_closed != closed {
+            self.lid_closed = closed;
+            self.recompute_output_layout();
+            if !closed {
+                self.notify_user_activity();
+            }
         }
     }
 
@@ -1482,16 +1490,19 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
-    use kanso_core::LogicalRect;
+    use kanso_core::{ConnectorSnapshot, LogicalRect, PowerEvent, PowerState};
     use smithay::backend::renderer::pixman::PixmanRenderer;
     use smithay::input::keyboard::{
         GrabStartData as KeyboardGrabStartData, KeyboardGrab, KeyboardInnerHandle,
     };
+    use smithay::output::Subpixel;
     use smithay::reexports::calloop::EventLoop;
     use smithay::reexports::wayland_server::Display;
+    use smithay::utils::Transform;
 
     use crate::compositor::backend::headless::HeadlessBackend;
     use crate::compositor::render::CursorCache;
+    use crate::compositor::state::{build_output_from_snapshot, ManagedOutput};
 
     struct TestImeGrab {
         start_data: KeyboardGrabStartData<KansoState<HeadlessBackend>>,
@@ -1643,6 +1654,208 @@ mod tests {
         kb.release_source(&mut state, KeyboardSource::MAIN);
         assert!(kb.pressed_keys().is_empty());
 
+        Ok(())
+    }
+
+    fn push_test_output(
+        state: &mut KansoState<HeadlessBackend>,
+        name: &str,
+        is_internal: bool,
+        logical_x: i32,
+    ) {
+        let snapshot = ConnectorSnapshot {
+            name: name.to_string(),
+            is_internal,
+            preferred_width: 1920,
+            preferred_height: 1080,
+            preferred_refresh_mhz: 60_000,
+        };
+        let output = build_output_from_snapshot(
+            &snapshot,
+            1.0,
+            (logical_x, 0).into(),
+            (0, 0),
+            Subpixel::Unknown,
+            Transform::Normal,
+        );
+        state.space.map_output(&output, (logical_x, 0));
+        state.outputs.push(ManagedOutput {
+            output,
+            global: None,
+            enabled: true,
+            dpms_on: true,
+            is_internal,
+            snapshot,
+            lock_surface: None,
+        });
+    }
+
+    #[test]
+    fn lid_open_wakes_display_while_lid_close_does_not() -> Result<(), String> {
+        let mut state = init_test_state()?;
+        push_test_output(&mut state, "eDP-1", true, 0);
+
+        state.handle_power_event(PowerEvent::IdleBlankTimeout);
+        assert_eq!(state.power.state(), PowerState::Blanked);
+        assert!(!state.power.is_dpms_on());
+        assert!(!state.outputs[0].dpms_on);
+
+        // Closing the lid must update lid_closed without waking a blanked display.
+        state.handle_lid_switch(true);
+        assert!(state.lid_closed);
+        assert_eq!(state.power.state(), PowerState::Blanked);
+        assert!(!state.power.is_dpms_on());
+        assert!(!state.outputs[0].dpms_on);
+
+        // Opening the lid must call notify_user_activity() and wake DPMS immediately.
+        state.handle_lid_switch(false);
+        assert!(!state.lid_closed);
+        assert_eq!(state.power.state(), PowerState::Active);
+        assert!(state.power.is_dpms_on());
+        assert!(state.outputs[0].dpms_on);
+
+        // Also simulate delayed gpio-keys-polled Switch::Lid Off arriving after LockedAndBlanked resume.
+        state.handle_power_event(PowerEvent::BeforeSleep);
+        state.handle_power_event(PowerEvent::SessionLocked);
+        state.handle_power_event(PowerEvent::Resume {
+            spurious_wake: true,
+        });
+        assert_eq!(state.power.state(), PowerState::LockedAndBlanked);
+        state.handle_lid_switch(true);
+        assert!(!state.power.is_dpms_on());
+
+        // Add an external output to verify layout recomputation re-enables eDP-1 and wakes DPMS on open.
+        push_test_output(&mut state, "DP-1", false, 1920);
+        state.recompute_output_layout();
+        assert!(!state.outputs[0].enabled);
+        assert!(state.outputs[1].enabled);
+
+        state.handle_lid_switch(false);
+        assert!(!state.lid_closed);
+        assert!(state.outputs[0].enabled);
+        assert!(state.outputs[1].enabled);
+        assert_eq!(state.power.state(), PowerState::Locked);
+        assert!(state.power.is_dpms_on());
+        assert!(state.outputs[0].dpms_on);
+        assert!(state.outputs[1].dpms_on);
+
+        state.shutdown_services();
+        Ok(())
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    struct TestSwitchDevice;
+
+    impl smithay::backend::input::Device for TestSwitchDevice {
+        fn id(&self) -> String {
+            "test-lid".to_string()
+        }
+        fn name(&self) -> String {
+            "Lid Switch".to_string()
+        }
+        fn has_capability(&self, _capability: smithay::backend::input::DeviceCapability) -> bool {
+            false
+        }
+        fn usb_id(&self) -> Option<(u32, u32)> {
+            None
+        }
+        fn syspath(&self) -> Option<std::path::PathBuf> {
+            None
+        }
+    }
+
+    struct TestSwitchEvent {
+        switch: Option<Switch>,
+        state: SwitchState,
+    }
+
+    struct TestSwitchBackend;
+
+    impl smithay::backend::input::Event<TestSwitchBackend> for TestSwitchEvent {
+        fn time(&self) -> InputTime {
+            InputTime::from_millis(0)
+        }
+        fn device(&self) -> TestSwitchDevice {
+            TestSwitchDevice
+        }
+    }
+
+    impl SwitchToggleEvent<TestSwitchBackend> for TestSwitchEvent {
+        fn switch(&self) -> Option<Switch> {
+            self.switch
+        }
+        fn state(&self) -> SwitchState {
+            self.state
+        }
+    }
+
+    impl InputBackend for TestSwitchBackend {
+        type Device = TestSwitchDevice;
+        type KeyboardKeyEvent = smithay::backend::input::UnusedEvent;
+        type PointerAxisEvent = smithay::backend::input::UnusedEvent;
+        type PointerButtonEvent = smithay::backend::input::UnusedEvent;
+        type PointerMotionEvent = smithay::backend::input::UnusedEvent;
+        type PointerMotionAbsoluteEvent = smithay::backend::input::UnusedEvent;
+        type GestureSwipeBeginEvent = smithay::backend::input::UnusedEvent;
+        type GestureSwipeUpdateEvent = smithay::backend::input::UnusedEvent;
+        type GestureSwipeEndEvent = smithay::backend::input::UnusedEvent;
+        type GesturePinchBeginEvent = smithay::backend::input::UnusedEvent;
+        type GesturePinchUpdateEvent = smithay::backend::input::UnusedEvent;
+        type GesturePinchEndEvent = smithay::backend::input::UnusedEvent;
+        type GestureHoldBeginEvent = smithay::backend::input::UnusedEvent;
+        type GestureHoldEndEvent = smithay::backend::input::UnusedEvent;
+        type TouchDownEvent = smithay::backend::input::UnusedEvent;
+        type TouchUpEvent = smithay::backend::input::UnusedEvent;
+        type TouchMotionEvent = smithay::backend::input::UnusedEvent;
+        type TouchCancelEvent = smithay::backend::input::UnusedEvent;
+        type TouchFrameEvent = smithay::backend::input::UnusedEvent;
+        type TabletToolAxisEvent = smithay::backend::input::UnusedEvent;
+        type TabletToolProximityEvent = smithay::backend::input::UnusedEvent;
+        type TabletToolTipEvent = smithay::backend::input::UnusedEvent;
+        type TabletToolButtonEvent = smithay::backend::input::UnusedEvent;
+        type SwitchToggleEvent = TestSwitchEvent;
+        type SpecialEvent = ();
+    }
+
+    #[test]
+    fn process_input_switch_toggle_routes_lid_events_only() -> Result<(), String> {
+        let mut state = init_test_state()?;
+        push_test_output(&mut state, "eDP-1", true, 0);
+        state.handle_power_event(PowerEvent::IdleBlankTimeout);
+        assert!(!state.power.is_dpms_on());
+
+        // Non-lid switches must neither toggle lid_closed nor wake DPMS.
+        state.process_input_event::<TestSwitchBackend>(InputEvent::SwitchToggle {
+            event: TestSwitchEvent {
+                switch: Some(Switch::TabletMode),
+                state: SwitchState::Off,
+            },
+        });
+        assert!(!state.lid_closed);
+        assert!(!state.power.is_dpms_on());
+
+        // Switch::Lid On closes lid without waking display.
+        state.process_input_event::<TestSwitchBackend>(InputEvent::SwitchToggle {
+            event: TestSwitchEvent {
+                switch: Some(Switch::Lid),
+                state: SwitchState::On,
+            },
+        });
+        assert!(state.lid_closed);
+        assert!(!state.power.is_dpms_on());
+
+        // Switch::Lid Off opens lid and wakes display via notify_user_activity().
+        state.process_input_event::<TestSwitchBackend>(InputEvent::SwitchToggle {
+            event: TestSwitchEvent {
+                switch: Some(Switch::Lid),
+                state: SwitchState::Off,
+            },
+        });
+        assert!(!state.lid_closed);
+        assert!(state.power.is_dpms_on());
+        assert!(state.outputs[0].dpms_on);
+
+        state.shutdown_services();
         Ok(())
     }
 }

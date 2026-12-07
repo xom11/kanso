@@ -13,7 +13,7 @@ use tracing::{debug, info, warn};
 
 use super::backend::BackendOps;
 use super::state::KansoState;
-use super::util::{reset_child_signal_mask, SpawnEnv};
+use super::util::{reset_child_signal_mask, set_child_pdeathsig, SpawnEnv};
 
 /// Notifications received from `systemd-logind` over the system D-Bus and async hook workers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,12 +38,15 @@ pub struct LogindBridge {
     caffeine_fallback_token: Option<RegistrationToken>,
     wake_hook_gen: u64,
     shutting_down: bool,
+    #[cfg(test)]
+    mock_delay_with_cat: bool,
 }
 
 impl LogindBridge {
-    /// Start `dbus-monitor` watching `PrepareForSleep` and acquire initial sleep delay/caffeine locks.
+    /// Start `dbus-monitor` watching `PrepareForSleep` and optionally acquire initial sleep delay/caffeine locks.
     pub fn start<B: BackendOps + 'static>(
         loop_handle: &LoopHandle<'static, KansoState<B>>,
+        acquire_delay_lock: bool,
         caffeine_inhibit: bool,
     ) -> Self {
         let (tx, rx) = channel::channel::<LogindEvent>();
@@ -72,12 +75,66 @@ impl LogindBridge {
             caffeine_fallback_token: None,
             wake_hook_gen: 0,
             shutting_down: false,
+            #[cfg(test)]
+            mock_delay_with_cat: false,
         };
 
         bridge.spawn_monitor(loop_handle);
-        bridge.acquire_delay_lock();
+        if acquire_delay_lock {
+            bridge.acquire_delay_lock();
+        }
         bridge.sync_caffeine_inhibitor(loop_handle, caffeine_inhibit);
         bridge
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test<B: BackendOps + 'static>(
+        loop_handle: &LoopHandle<'static, KansoState<B>>,
+        acquire_delay_lock: bool,
+    ) -> Self {
+        let (tx, rx) = channel::channel::<LogindEvent>();
+        let channel_token = loop_handle
+            .insert_source(rx, |evt, _, state| {
+                if let ChannelEvent::Msg(logind_evt) = evt {
+                    state.handle_logind_event(logind_evt);
+                }
+            })
+            .ok();
+
+        let mut bridge = Self {
+            event_tx: channel_token.as_ref().map(|_| tx),
+            channel_token,
+            monitor_child: None,
+            monitor_thread: None,
+            monitor_restart_token: None,
+            monitor_backoff_secs: 1,
+            delay_child: None,
+            caffeine_child: None,
+            sleep_fallback_token: None,
+            caffeine_fallback_token: None,
+            wake_hook_gen: 0,
+            shutting_down: false,
+            mock_delay_with_cat: true,
+        };
+        if acquire_delay_lock {
+            bridge.acquire_delay_lock();
+        }
+        bridge
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_active_delay_lock(&mut self) -> bool {
+        is_child_running(&mut self.delay_child)
+    }
+
+    #[cfg(test)]
+    fn use_mock_delay_child(&self) -> bool {
+        self.mock_delay_with_cat
+    }
+
+    #[cfg(not(test))]
+    fn use_mock_delay_child(&self) -> bool {
+        false
     }
 
     pub(crate) fn bump_wake_hook_gen(&mut self) -> u64 {
@@ -141,6 +198,7 @@ impl LogindBridge {
         .stderr(Stdio::null())
         .process_group(0);
         reset_child_signal_mask(&mut cmd);
+        set_child_pdeathsig(&mut cmd, libc::SIGKILL);
 
         match cmd.spawn() {
             Ok(mut child) => {
@@ -232,24 +290,29 @@ impl LogindBridge {
 
     /// Acquire a `sleep` delay inhibitor so `logind` waits for session locking before suspend.
     pub fn acquire_delay_lock(&mut self) {
-        if is_child_running(&mut self.delay_child) {
+        if self.shutting_down || is_child_running(&mut self.delay_child) {
             return;
         }
 
-        let mut cmd = Command::new("systemd-inhibit");
-        cmd.args([
-            "--what=sleep",
-            "--mode=delay",
-            "--who=kanso",
-            "--why=Lock session before sleep",
-            "sleep",
-            "infinity",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0);
+        let mut cmd = if self.use_mock_delay_child() {
+            Command::new("cat")
+        } else {
+            let mut c = Command::new("systemd-inhibit");
+            c.args([
+                "--what=sleep",
+                "--mode=delay",
+                "--who=kanso",
+                "--why=Lock session before sleep",
+                "cat",
+            ]);
+            c
+        };
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
         reset_child_signal_mask(&mut cmd);
+        set_child_pdeathsig(&mut cmd, libc::SIGTERM);
 
         match cmd.spawn() {
             Ok(child) => {
@@ -259,6 +322,19 @@ impl LogindBridge {
             Err(err) => {
                 debug!(error = %err, "failed spawning systemd-inhibit delay lock");
             }
+        }
+    }
+
+    /// Acquire or release the `sleep` delay inhibitor according to current configuration/lock state.
+    pub fn sync_delay_lock<B: BackendOps + 'static>(
+        &mut self,
+        loop_handle: &LoopHandle<'static, KansoState<B>>,
+        enable: bool,
+    ) {
+        if enable {
+            self.acquire_delay_lock();
+        } else {
+            self.release_delay_lock(loop_handle);
         }
     }
 
@@ -555,14 +631,14 @@ fn spawn_inhibit_block(what: &str) -> std::io::Result<Child> {
         "--mode=block",
         "--who=kanso",
         "--why=Kanso caffeine",
-        "sleep",
-        "infinity",
+        "cat",
     ])
-    .stdin(Stdio::null())
+    .stdin(Stdio::piped())
     .stdout(Stdio::null())
     .stderr(Stdio::null())
     .process_group(0);
     reset_child_signal_mask(&mut cmd);
+    set_child_pdeathsig(&mut cmd, libc::SIGTERM);
     cmd.spawn()
 }
 
@@ -585,6 +661,26 @@ fn kill_and_wait(slot: &mut Option<Child>) -> bool {
     };
     if let Ok(Some(_)) = child.try_wait() {
         return true;
+    }
+    if let Some(stdin) = child.stdin.take() {
+        // Close the pipe write-end so `cat` exits cleanly on EOF and systemd-inhibit releases D-Bus state.
+        drop(stdin);
+        let deadline = Instant::now() + Duration::from_millis(100);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return true,
+                Ok(None) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    thread::sleep(
+                        Duration::from_millis(5).min(deadline.saturating_duration_since(now)),
+                    );
+                }
+                Err(_) => break,
+            }
+        }
     }
     if let Ok(pgid) = i32::try_from(child.id()) {
         let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
@@ -634,5 +730,84 @@ mod tests {
             None
         );
         assert_eq!(parser.feed_line("   boolean true"), None);
+    }
+
+    #[test]
+    fn kill_and_wait_ends_piped_cat_cleanly_via_eof() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        struct MarkerCleanup(std::path::PathBuf);
+        impl Drop for MarkerCleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let marker = std::env::temp_dir().join(format!(
+            "kanso-logind-eof-{}-{id}.marker",
+            std::process::id()
+        ));
+        let _cleanup = MarkerCleanup(marker.clone());
+        let _ = std::fs::remove_file(&marker);
+
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "cat && printf ok > \"$1\"",
+            "_",
+            &marker.to_string_lossy(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+        reset_child_signal_mask(&mut cmd);
+        set_child_pdeathsig(&mut cmd, libc::SIGTERM);
+
+        let mut slot = Some(cmd.spawn().expect("spawn cat wrapper"));
+        thread::sleep(Duration::from_millis(15));
+        assert!(
+            is_child_running(&mut slot),
+            "piped cat child must remain blocked until stdin closes"
+        );
+
+        assert!(kill_and_wait(&mut slot));
+        assert!(slot.is_none());
+        assert_eq!(
+            std::fs::read_to_string(&marker).ok().as_deref(),
+            Some("ok"),
+            "kill_and_wait should close stdin so cat exits cleanly on EOF without SIGKILL"
+        );
+    }
+
+    #[test]
+    fn kill_and_wait_ends_raw_cat_and_falls_back_when_ignoring_eof() {
+        let mut cat_cmd = Command::new("cat");
+        cat_cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        reset_child_signal_mask(&mut cat_cmd);
+        set_child_pdeathsig(&mut cat_cmd, libc::SIGTERM);
+
+        let mut cat_slot = Some(cat_cmd.spawn().expect("spawn cat"));
+        assert!(is_child_running(&mut cat_slot));
+        assert!(kill_and_wait(&mut cat_slot));
+        assert!(cat_slot.is_none());
+        assert!(!kill_and_wait(&mut cat_slot));
+
+        let mut stubborn_cmd = Command::new("sh");
+        stubborn_cmd
+            .args(["-c", "sleep 30"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        let mut stubborn_slot = Some(stubborn_cmd.spawn().expect("spawn stubborn child"));
+        assert!(kill_and_wait(&mut stubborn_slot));
+        assert!(stubborn_slot.is_none());
     }
 }

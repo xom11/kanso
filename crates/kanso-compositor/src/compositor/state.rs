@@ -500,7 +500,11 @@ impl<B: BackendOps + 'static> KansoState<B> {
 
         let logind = if start_session_guard {
             let inhibit = power.caffeine() && config.config.idle.caffeine_inhibit_logind;
-            Some(LogindBridge::start(&loop_handle, inhibit))
+            let delay_lock = should_hold_sleep_delay_lock(
+                power.is_locked(),
+                config.config.idle.lock_cmd.as_deref(),
+            );
+            Some(LogindBridge::start(&loop_handle, delay_lock, inhibit))
         } else {
             None
         };
@@ -607,6 +611,19 @@ impl<B: BackendOps + 'static> KansoState<B> {
         self.session_lock_active() || self.power.is_locked()
     }
 
+    /// Returns `true` if any connected output is external (`!is_internal`).
+    pub fn has_external_output(&self) -> bool {
+        self.outputs.iter().any(|mo| !mo.is_internal)
+    }
+
+    /// Returns `true` when Kanso should hold a `systemd-inhibit --mode=delay` lock for sleep locking.
+    pub(crate) fn wants_sleep_delay_lock(&self) -> bool {
+        should_hold_sleep_delay_lock(
+            self.power.is_locked(),
+            self.config.config.idle.lock_cmd.as_deref(),
+        )
+    }
+
     fn is_lock_surface(&self, surface: &WlSurface) -> bool {
         let mut root = surface.clone();
         while let Some(parent) = get_parent(&root) {
@@ -683,14 +700,27 @@ impl<B: BackendOps + 'static> KansoState<B> {
             LogindEvent::PrepareForSleep(false) => {
                 info!("logind PrepareForSleep(false) received");
                 let loop_h = self.handle.clone();
+                let wants_delay_lock = self.wants_sleep_delay_lock();
                 let (hook_gen, hook_tx) = if let Some(ref mut logind) = self.logind {
                     logind.reset_monitor_backoff();
                     logind.cancel_sleep_fallback_timer(&loop_h);
-                    logind.acquire_delay_lock();
+                    if wants_delay_lock {
+                        logind.acquire_delay_lock();
+                    }
                     (logind.bump_wake_hook_gen(), logind.event_sender())
                 } else {
                     (0, None)
                 };
+
+                if self.lid_closed && !self.has_external_output() {
+                    debug!(
+                        "lid closed without external output; suppressing display wake without before_wake_hook"
+                    );
+                    self.handle_power_event(PowerEvent::Resume {
+                        spurious_wake: true,
+                    });
+                    return;
+                }
 
                 let hook_cmd = self
                     .config
@@ -899,7 +929,9 @@ impl<B: BackendOps + 'static> KansoState<B> {
         }
 
         let loop_handle = self.handle.clone();
+        let wants_delay_lock = self.wants_sleep_delay_lock();
         if let Some(ref mut logind) = self.logind {
+            logind.sync_delay_lock(&loop_handle, wants_delay_lock);
             let inhibit = self.power.caffeine() && self.config.config.idle.caffeine_inhibit_logind;
             logind.sync_caffeine_inhibitor(&loop_handle, inhibit);
         }
@@ -3619,6 +3651,10 @@ fn effective_extra_env(config: &ValidatedConfig) -> BTreeMap<String, String> {
     extra
 }
 
+pub(crate) fn should_hold_sleep_delay_lock(locked: bool, lock_cmd: Option<&str>) -> bool {
+    !locked && lock_cmd.is_some_and(|s| !s.trim().is_empty())
+}
+
 fn probe_initial_lid_closed() -> bool {
     let Ok(entries) = std::fs::read_dir("/proc/acpi/button/lid") else {
         return false;
@@ -3686,3 +3722,315 @@ fn save_output_mode_state_file(raw: &str, mode: OutputMode) {
 }
 
 delegate_dispatch2!(@<B: BackendOps + 'static> KansoState<B>);
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::thread;
+
+    use kanso_config::load_from_str;
+    use kanso_core::PowerState;
+    use smithay::backend::renderer::pixman::PixmanRenderer;
+    use smithay::reexports::calloop::EventLoop;
+    use smithay::utils::Transform;
+
+    use super::*;
+    use crate::compositor::backend::headless::HeadlessBackend;
+    use crate::compositor::render::CursorCache;
+
+    struct TempFileGuard(PathBuf);
+    impl TempFileGuard {
+        fn new(prefix: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            Self(std::env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id())))
+        }
+    }
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn init_state_from_toml(
+        toml_text: &str,
+        config_path: Option<PathBuf>,
+    ) -> Result<
+        (
+            EventLoop<'static, KansoState<HeadlessBackend>>,
+            KansoState<HeadlessBackend>,
+        ),
+        String,
+    > {
+        let event_loop: EventLoop<'static, KansoState<HeadlessBackend>> =
+            EventLoop::try_new().map_err(|e| e.to_string())?;
+        let display: Display<KansoState<HeadlessBackend>> =
+            Display::new().map_err(|e| e.to_string())?;
+        let path_ref = config_path
+            .as_deref()
+            .unwrap_or_else(|| std::path::Path::new("test.toml"));
+        let config = load_from_str(toml_text, path_ref).map_err(|errs| format!("{errs:?}"))?;
+        let renderer = PixmanRenderer::new().map_err(|e| e.to_string())?;
+        let cursor_cache = CursorCache::new("default", 24);
+        let state = KansoState::init(
+            display,
+            event_loop.handle(),
+            HeadlessBackend {
+                renderer,
+                cursor_cache,
+            },
+            config,
+            config_path,
+            false,
+            false,
+        )?;
+        Ok((event_loop, state))
+    }
+
+    fn push_output(
+        state: &mut KansoState<HeadlessBackend>,
+        name: &str,
+        is_internal: bool,
+        dpms_on: bool,
+    ) {
+        let snapshot = ConnectorSnapshot {
+            name: name.to_string(),
+            is_internal,
+            preferred_width: 1920,
+            preferred_height: 1080,
+            preferred_refresh_mhz: 60_000,
+        };
+        let output = build_output_from_snapshot(
+            &snapshot,
+            1.0,
+            (0, 0).into(),
+            (0, 0),
+            Subpixel::Unknown,
+            Transform::Normal,
+        );
+        state.space.map_output(&output, (0, 0));
+        state.outputs.push(ManagedOutput {
+            output,
+            global: None,
+            enabled: true,
+            dpms_on,
+            is_internal,
+            snapshot,
+            lock_surface: None,
+        });
+    }
+
+    #[test]
+    fn has_external_output_detects_non_internal_outputs() -> Result<(), String> {
+        let (_loop, mut state) = init_state_from_toml("", None)?;
+        assert!(!state.has_external_output());
+
+        push_output(&mut state, "eDP-1", true, true);
+        assert!(!state.has_external_output());
+
+        push_output(&mut state, "DP-1", false, true);
+        assert!(state.has_external_output());
+
+        state.shutdown_services();
+        Ok(())
+    }
+
+    #[test]
+    fn lid_closed_resume_without_external_output_suppresses_wake_and_skips_hook(
+    ) -> Result<(), String> {
+        let marker = TempFileGuard::new("kanso-wake-hook-skip");
+        let _ = std::fs::remove_file(&marker.0);
+        let toml = format!(
+            "[outputs]\nbefore_wake_hook = \"printf ran > '{}'\"\n",
+            marker.0.display()
+        );
+        let (mut event_loop, mut state) = init_state_from_toml(&toml, None)?;
+        state.logind = Some(LogindBridge::new_for_test(&event_loop.handle(), false));
+        push_output(&mut state, "eDP-1", true, true);
+
+        state.handle_power_event(PowerEvent::BeforeSleep);
+        state.handle_power_event(PowerEvent::SessionLocked);
+        assert_eq!(state.power.state(), PowerState::LockedAndBlanked);
+        assert!(!state.outputs[0].dpms_on);
+
+        state.lid_closed = true;
+        state.handle_logind_event(LogindEvent::PrepareForSleep(false));
+
+        assert_eq!(state.power.state(), PowerState::LockedAndBlanked);
+        assert!(!state.power.is_dpms_on());
+        assert!(!state.outputs[0].dpms_on);
+
+        // Give any hypothetical background hook thread time to run and dispatch the loop.
+        thread::sleep(Duration::from_millis(50));
+        let _ = event_loop.dispatch(Some(Duration::from_millis(10)), &mut state);
+        assert!(
+            !marker.0.exists(),
+            "before_wake_hook must not be spawned when lid is closed without external outputs"
+        );
+
+        state.shutdown_services();
+        Ok(())
+    }
+
+    #[test]
+    fn lid_closed_resume_with_external_output_allows_wake() -> Result<(), String> {
+        let (_loop, mut state) = init_state_from_toml("", None)?;
+        push_output(&mut state, "eDP-1", true, true);
+        push_output(&mut state, "DP-1", false, true);
+
+        state.handle_power_event(PowerEvent::BeforeSleep);
+        state.handle_power_event(PowerEvent::SessionLocked);
+        assert_eq!(state.power.state(), PowerState::LockedAndBlanked);
+        assert!(!state.outputs[1].dpms_on);
+
+        state.lid_closed = true;
+        state.handle_logind_event(LogindEvent::PrepareForSleep(false));
+
+        assert_eq!(state.power.state(), PowerState::Locked);
+        assert!(state.power.is_dpms_on());
+        assert!(state.outputs[1].dpms_on);
+
+        state.shutdown_services();
+        Ok(())
+    }
+
+    #[test]
+    fn should_hold_sleep_delay_lock_requires_unlocked_and_non_empty_lock_cmd() {
+        assert!(!should_hold_sleep_delay_lock(false, None));
+        assert!(!should_hold_sleep_delay_lock(false, Some("")));
+        assert!(!should_hold_sleep_delay_lock(false, Some("   \t ")));
+        assert!(should_hold_sleep_delay_lock(false, Some("hyprlock")));
+        assert!(!should_hold_sleep_delay_lock(true, Some("hyprlock")));
+        assert!(!should_hold_sleep_delay_lock(true, None));
+    }
+
+    #[test]
+    fn delay_lock_skipped_when_locked_or_lock_cmd_unset_and_reacquired_on_unlock(
+    ) -> Result<(), String> {
+        // Case 1: lock_cmd set -> acquired when unlocked, released on lock, skipped on resume while
+        // locked, and re-acquired when unlocked.
+        let (event_loop, mut state) =
+            init_state_from_toml("[idle]\nlock_cmd = \"hyprlock\"\n", None)?;
+        let initial_wants = state.wants_sleep_delay_lock();
+        assert!(initial_wants);
+        state.logind = Some(LogindBridge::new_for_test(
+            &event_loop.handle(),
+            initial_wants,
+        ));
+        assert!(state
+            .logind
+            .as_mut()
+            .is_some_and(LogindBridge::has_active_delay_lock));
+
+        state.handle_power_event(PowerEvent::SessionLocked);
+        assert!(!state.wants_sleep_delay_lock());
+        assert!(!state
+            .logind
+            .as_mut()
+            .is_some_and(LogindBridge::has_active_delay_lock));
+
+        state.handle_logind_event(LogindEvent::PrepareForSleep(false));
+        assert!(
+            !state
+                .logind
+                .as_mut()
+                .is_some_and(LogindBridge::has_active_delay_lock),
+            "delay lock must stay unacquired on resume while session is locked"
+        );
+
+        state.handle_power_event(PowerEvent::SessionUnlocked);
+        assert!(state.wants_sleep_delay_lock());
+        assert!(
+            state
+                .logind
+                .as_mut()
+                .is_some_and(LogindBridge::has_active_delay_lock),
+            "delay lock must be re-acquired upon unlocking when lock_cmd is configured"
+        );
+        state.shutdown_services();
+
+        // Case 2: lock_cmd unset -> never acquires delay lock on start, resume, or unlock.
+        let (event_loop2, mut state2) = init_state_from_toml("", None)?;
+        let initial_wants2 = state2.wants_sleep_delay_lock();
+        assert!(!initial_wants2);
+        state2.logind = Some(LogindBridge::new_for_test(
+            &event_loop2.handle(),
+            initial_wants2,
+        ));
+        assert!(!state2
+            .logind
+            .as_mut()
+            .is_some_and(LogindBridge::has_active_delay_lock));
+
+        state2.handle_logind_event(LogindEvent::PrepareForSleep(false));
+        assert!(!state2
+            .logind
+            .as_mut()
+            .is_some_and(LogindBridge::has_active_delay_lock));
+
+        state2.handle_power_event(PowerEvent::SessionLocked);
+        state2.handle_power_event(PowerEvent::SessionUnlocked);
+        assert!(!state2
+            .logind
+            .as_mut()
+            .is_some_and(LogindBridge::has_active_delay_lock));
+        state2.shutdown_services();
+
+        Ok(())
+    }
+
+    #[test]
+    fn config_hot_reload_syncs_sleep_delay_lock() -> Result<(), String> {
+        let cfg_file = TempFileGuard::new("kanso-reload-delay-lock.toml");
+        std::fs::write(&cfg_file.0, "[idle]\nlock_cmd = \"hyprlock\"\n")
+            .map_err(|e| e.to_string())?;
+
+        let (event_loop, mut state) = init_state_from_toml(
+            "[idle]\nlock_cmd = \"hyprlock\"\n",
+            Some(cfg_file.0.clone()),
+        )?;
+        let initial_wants = state.wants_sleep_delay_lock();
+        state.logind = Some(LogindBridge::new_for_test(
+            &event_loop.handle(),
+            initial_wants,
+        ));
+        assert!(state
+            .logind
+            .as_mut()
+            .is_some_and(LogindBridge::has_active_delay_lock));
+
+        // Clearing lock_cmd on hot-reload releases the delay lock.
+        std::fs::write(&cfg_file.0, "[idle]\n").map_err(|e| e.to_string())?;
+        state.reload_config()?;
+        assert!(!state.wants_sleep_delay_lock());
+        assert!(!state
+            .logind
+            .as_mut()
+            .is_some_and(LogindBridge::has_active_delay_lock));
+
+        // Re-adding lock_cmd while unlocked acquires the delay lock.
+        std::fs::write(&cfg_file.0, "[idle]\nlock_cmd = \"hyprlock\"\n")
+            .map_err(|e| e.to_string())?;
+        state.reload_config()?;
+        assert!(state.wants_sleep_delay_lock());
+        assert!(state
+            .logind
+            .as_mut()
+            .is_some_and(LogindBridge::has_active_delay_lock));
+
+        // Reloading while locked must NOT acquire a delay lock even with lock_cmd present.
+        state.handle_power_event(PowerEvent::SessionLocked);
+        assert!(!state
+            .logind
+            .as_mut()
+            .is_some_and(LogindBridge::has_active_delay_lock));
+        state.reload_config()?;
+        assert!(!state
+            .logind
+            .as_mut()
+            .is_some_and(LogindBridge::has_active_delay_lock));
+
+        state.shutdown_services();
+        Ok(())
+    }
+}

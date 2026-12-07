@@ -14,7 +14,7 @@ use tracing::warn;
 
 static DETACHED_CHILDREN: Mutex<Vec<Child>> = Mutex::new(Vec::new());
 
-/// Block compositor-managed signals (`SIGINT`, `SIGTERM`, `SIGCHLD`) on the current thread.
+/// Block compositor-managed signals (`SIGINT`, `SIGTERM`, `SIGHUP`, `SIGCHLD`) on the current thread.
 ///
 /// Must be invoked while the compositor process is still single-threaded so every spawned
 /// helper thread inherits the blocked mask and `calloop::signals::Signals` receives signals
@@ -23,6 +23,7 @@ pub fn block_compositor_signals() {
     let mut mask = SigSet::empty();
     mask.add(nix::sys::signal::Signal::SIGINT);
     mask.add(nix::sys::signal::Signal::SIGTERM);
+    mask.add(nix::sys::signal::Signal::SIGHUP);
     mask.add(nix::sys::signal::Signal::SIGCHLD);
     if let Err(err) = sigprocmask(SigmaskHow::SIG_BLOCK, Some(&mask), None) {
         warn!(error = %err, "failed blocking compositor signals");
@@ -32,8 +33,8 @@ pub fn block_compositor_signals() {
 /// Restore an empty blocked-signal mask and set `CLOSE_RANGE_CLOEXEC` on FDs `>= 3`
 /// in spawned child processes before `exec`.
 ///
-/// `calloop::signals::Signals` blocks `SIGINT`/`SIGTERM`/`SIGCHLD` on the compositor thread,
-/// which children would otherwise inherit across `fork`/`exec`.
+/// `calloop::signals::Signals` blocks `SIGINT`/`SIGTERM`/`SIGHUP`/`SIGCHLD` on the compositor
+/// thread, which children would otherwise inherit across `fork`/`exec`.
 pub fn reset_child_signal_mask(cmd: &mut Command) {
     // Safety: `SigSet::empty()`, `sigprocmask(SIG_SETMASK, ...)`, and `SYS_close_range`
     // (`CLOSE_RANGE_CLOEXEC`) are async-signal-safe and allocate-free.
@@ -50,6 +51,31 @@ pub fn reset_child_signal_mask(cmd: &mut Command) {
                     usize::MAX,
                     libc::CLOSE_RANGE_CLOEXEC as usize,
                 );
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Set `PR_SET_PDEATHSIG` on the child before `exec` and exit immediately if the parent died
+/// in the fork window before `prctl` completed.
+#[cfg(target_os = "linux")]
+pub fn set_child_pdeathsig(cmd: &mut Command, signal: i32) {
+    let parent_pid = unsafe { libc::getpid() };
+    // Safety: `prctl(PR_SET_PDEATHSIG, ...)`, `getppid()`, and `_exit()` are
+    // async-signal-safe and allocate-free.
+    unsafe {
+        cmd.pre_exec(move || {
+            let zero: libc::c_ulong = 0;
+            let _ = libc::prctl(
+                libc::PR_SET_PDEATHSIG,
+                signal as libc::c_ulong,
+                zero,
+                zero,
+                zero,
+            );
+            if libc::getppid() != parent_pid {
+                libc::_exit(1);
             }
             Ok(())
         });
@@ -381,6 +407,7 @@ mod tests {
         let mut blocked = SigSet::empty();
         blocked.add(Signal::SIGINT);
         blocked.add(Signal::SIGTERM);
+        blocked.add(Signal::SIGHUP);
         blocked.add(Signal::SIGCHLD);
         sigprocmask(SigmaskHow::SIG_BLOCK, Some(&blocked), Some(&mut old_mask))
             .expect("block signals");
@@ -422,5 +449,49 @@ mod tests {
             status.success(),
             "expected extra fd {fd_num} to be closed on exec via CLOSE_RANGE_CLOEXEC"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn set_child_pdeathsig_terminates_child_when_parent_thread_exits() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let mut child = std::thread::spawn(|| {
+            let mut cmd = Command::new("sleep");
+            cmd.arg("30")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            reset_child_signal_mask(&mut cmd);
+            set_child_pdeathsig(&mut cmd, libc::SIGKILL);
+            cmd.spawn().expect("spawn sleep child")
+        })
+        .join()
+        .expect("join spawner thread");
+
+        let status = child.wait().expect("wait for pdeathsig child");
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn set_child_pdeathsig_preserves_piped_stdin_with_reset_child_signal_mask() {
+        use std::io::Write;
+
+        let mut cmd = Command::new("cat");
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        reset_child_signal_mask(&mut cmd);
+        set_child_pdeathsig(&mut cmd, libc::SIGTERM);
+
+        let mut child = cmd.spawn().expect("spawn cat child");
+        {
+            let mut stdin = child.stdin.take().expect("piped stdin");
+            stdin.write_all(b"piped-ok").expect("write to piped stdin");
+        }
+        let output = child.wait_with_output().expect("wait for cat output");
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"piped-ok");
     }
 }

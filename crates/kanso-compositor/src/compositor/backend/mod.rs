@@ -53,12 +53,17 @@ pub fn compute_frame_flags(hw: &HardwareConfig) -> FrameFlags {
     flags
 }
 
-/// Register compositor signal handlers (`SIGINT`/`SIGTERM` shutdown and `SIGCHLD` reaping).
+/// Register compositor signal handlers (`SIGINT`/`SIGTERM`/`SIGHUP` shutdown and `SIGCHLD` reaping).
 pub fn register_signal_handlers<B: BackendOps + 'static>(
     loop_handle: &LoopHandle<'static, KansoState<B>>,
     log_shutdown: bool,
 ) {
-    match Signals::new(&[Signal::SIGINT, Signal::SIGTERM, Signal::SIGCHLD]) {
+    match Signals::new(&[
+        Signal::SIGINT,
+        Signal::SIGTERM,
+        Signal::SIGHUP,
+        Signal::SIGCHLD,
+    ]) {
         Ok(signals) => {
             if let Err(err) =
                 loop_handle.insert_source(signals, move |evt, _, state| match evt.signal() {
@@ -72,7 +77,7 @@ pub fn register_signal_handlers<B: BackendOps + 'static>(
                             xw.reap_and_rearm(&state.handle);
                         }
                     }
-                    Signal::SIGINT | Signal::SIGTERM => {
+                    Signal::SIGINT | Signal::SIGTERM | Signal::SIGHUP => {
                         if log_shutdown {
                             info!(signal = ?evt.signal(), "received shutdown signal");
                         }
