@@ -10,7 +10,7 @@ A modern, cleanroom **stacking (floating) Wayland compositor** written in Rust o
 - **Strictly validated TOML config + live reload:** Modular `include = [...]` files with cycle detection, `#[serde(deny_unknown_fields)]` schema enforcement, honest `kanso validate` exit codes, strictly read-only config handling (safe behind Nix store/dotfile symlinks), and atomic hot-reload.
 - **Native Output & Power Policy Engine:** Multi-monitor modes (`extend`, `external`, `internal`), lid-switch awareness, lone-head safety, atomic DPI scaling before `wl_output` advertisement, sticky DPMS blanking separate from output disable, and optional spurious-wake hooks.
 - **Versioned JSON IPC (`kanso msg`):** Unix domain socket protocol to query windows/outputs/workspaces, dispatch actions, and subscribe to live focus/output/lock events.
-- **Built for daily-driver Linux setups:** First-class `fcitx5` (`text-input-v3` + `input-method-v2` + `virtual-keyboard-v1`), `wlr-layer-shell`, `ext-session-lock`, `zwlr_foreign_toplevel_manager_v1`, multi-GPU Optimus (`drm_devices`), ARM64 (`aarch64-linux`), and NixOS Flake support.
+- **Built for daily-driver Linux setups:** First-class `fcitx5` (`text-input-v3` + `input-method-v2` + `virtual-keyboard-v1`), `zwlr_virtual_pointer_v1`, `wlr-layer-shell`, `ext-session-lock`, `zwlr_foreign_toplevel_manager_v1`, multi-GPU Optimus (`drm_devices`), ARM64 (`aarch64-linux`), and NixOS Flake support.
 
 ## Installation & NixOS Flake Usage
 

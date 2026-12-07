@@ -39,6 +39,7 @@ use super::backend::BackendOps;
 use super::focus::FocusTarget;
 use super::keybinds::KeyFilterDecision;
 use super::state::KansoState;
+use super::virtual_pointer::{compute_absolute_position, VirtualPointerHandler};
 
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
@@ -265,95 +266,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
                 let btn_state = event.state();
                 let serial = SERIAL_COUNTER.next_serial();
                 let time = event.time();
-                let Some(pointer) = self.seat.get_pointer() else {
-                    return;
-                };
-                let pos = pointer.current_location();
-                let was_grabbed = pointer.is_grabbed();
-
-                if btn_state == ButtonState::Pressed {
-                    let super_held = self
-                        .seat
-                        .get_keyboard()
-                        .map(|kb| kb.modifier_state().logo)
-                        .unwrap_or(false);
-
-                    if !self.is_session_locked()
-                        && super_held
-                        && (button == BTN_LEFT || button == BTN_RIGHT)
-                    {
-                        if let Some(hit) = self.surface_under(pos) {
-                            if let Some(win_id) = hit.window_id {
-                                self.on_demand_layer_focus = None;
-                                self.focus_and_raise_window(win_id, serial);
-                                if !pointer.is_grabbed() {
-                                    let start_data = PointerGrabStartData {
-                                        focus: None,
-                                        button,
-                                        location: pos,
-                                    };
-                                    if button == BTN_LEFT {
-                                        self.start_pointer_move_grab(
-                                            win_id, &pointer, start_data, serial,
-                                        );
-                                    } else {
-                                        let edge = self
-                                            .wm
-                                            .window(win_id)
-                                            .map(|w| {
-                                                let cx = w.rect.x + w.rect.width * 0.5;
-                                                let cy = w.rect.y + w.rect.height * 0.5;
-                                                match (pos.x < cx, pos.y < cy) {
-                                                    (true, true) => {
-                                                        xdg_toplevel::ResizeEdge::TopLeft
-                                                    }
-                                                    (false, true) => {
-                                                        xdg_toplevel::ResizeEdge::TopRight
-                                                    }
-                                                    (true, false) => {
-                                                        xdg_toplevel::ResizeEdge::BottomLeft
-                                                    }
-                                                    (false, false) => {
-                                                        xdg_toplevel::ResizeEdge::BottomRight
-                                                    }
-                                                }
-                                            })
-                                            .unwrap_or(xdg_toplevel::ResizeEdge::BottomRight);
-                                        self.start_pointer_resize_grab(
-                                            win_id, edge, &pointer, start_data, serial,
-                                        );
-                                    }
-                                    return;
-                                }
-                            }
-                        }
-                    }
-
-                    self.update_focus_at(pos, serial);
-                }
-
-                pointer.button(
-                    self,
-                    &ButtonEvent {
-                        button,
-                        state: btn_state,
-                        serial,
-                        time,
-                    },
-                );
-                pointer.frame(self);
-                if was_grabbed && !pointer.is_grabbed() {
-                    self.refresh_popup_grab();
-                    self.update_pointer_focus();
-                    if btn_state == ButtonState::Pressed {
-                        self.update_focus_at(pos, serial);
-                    }
-                }
-                if let Some(out) = self.output_at(pos) {
-                    self.backend.request_redraw_output(&out);
-                } else {
-                    self.backend.request_redraw();
-                }
+                self.handle_pointer_button(button, btn_state, serial, time);
             }
             InputEvent::PointerAxis { event } => {
                 self.notify_user_activity();
@@ -616,6 +529,94 @@ impl<B: BackendOps + 'static> KansoState<B> {
         )
             .into();
         Some(event.position_transformed(size) + Point::from((out_rect.x, out_rect.y)))
+    }
+
+    pub(crate) fn handle_pointer_button(
+        &mut self,
+        button: u32,
+        btn_state: ButtonState,
+        serial: Serial,
+        time: InputTime,
+    ) {
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        let pos = pointer.current_location();
+        let was_grabbed = pointer.is_grabbed();
+
+        if btn_state == ButtonState::Pressed {
+            let super_held = self
+                .seat
+                .get_keyboard()
+                .map(|kb| kb.modifier_state().logo)
+                .unwrap_or(false);
+
+            if !self.is_session_locked()
+                && super_held
+                && (button == BTN_LEFT || button == BTN_RIGHT)
+            {
+                if let Some(hit) = self.surface_under(pos) {
+                    if let Some(win_id) = hit.window_id {
+                        self.on_demand_layer_focus = None;
+                        self.focus_and_raise_window(win_id, serial);
+                        if !pointer.is_grabbed() {
+                            let start_data = PointerGrabStartData {
+                                focus: None,
+                                button,
+                                location: pos,
+                            };
+                            if button == BTN_LEFT {
+                                self.start_pointer_move_grab(win_id, &pointer, start_data, serial);
+                            } else {
+                                let edge = self
+                                    .wm
+                                    .window(win_id)
+                                    .map(|w| {
+                                        let cx = w.rect.x + w.rect.width * 0.5;
+                                        let cy = w.rect.y + w.rect.height * 0.5;
+                                        match (pos.x < cx, pos.y < cy) {
+                                            (true, true) => xdg_toplevel::ResizeEdge::TopLeft,
+                                            (false, true) => xdg_toplevel::ResizeEdge::TopRight,
+                                            (true, false) => xdg_toplevel::ResizeEdge::BottomLeft,
+                                            (false, false) => xdg_toplevel::ResizeEdge::BottomRight,
+                                        }
+                                    })
+                                    .unwrap_or(xdg_toplevel::ResizeEdge::BottomRight);
+                                self.start_pointer_resize_grab(
+                                    win_id, edge, &pointer, start_data, serial,
+                                );
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+
+            self.update_focus_at(pos, serial);
+        }
+
+        pointer.button(
+            self,
+            &ButtonEvent {
+                button,
+                state: btn_state,
+                serial,
+                time,
+            },
+        );
+        pointer.frame(self);
+        if was_grabbed && !pointer.is_grabbed() {
+            self.refresh_popup_grab();
+            self.update_pointer_focus();
+            if btn_state == ButtonState::Pressed {
+                self.update_focus_at(pos, serial);
+            }
+        }
+        if let Some(out) = self.output_at(pos) {
+            self.backend.request_redraw_output(&out);
+        } else {
+            self.backend.request_redraw();
+        }
     }
 
     fn move_pointer_to(
@@ -1049,6 +1050,99 @@ impl<B: BackendOps + 'static> VirtualKeyboardHandler for KansoState<B> {
                 }
             }
             _ => {}
+        }
+    }
+}
+
+impl<B: BackendOps + 'static> VirtualPointerHandler for KansoState<B> {
+    fn virtual_pointer_motion(&mut self, delta: Point<f64, Logical>, time: InputTime) {
+        if self.is_session_locked() {
+            return;
+        }
+        self.notify_user_activity();
+        let cur = self
+            .seat
+            .get_pointer()
+            .map(|p| p.current_location())
+            .unwrap_or_default();
+        let next_pos = self.clamp_pointer_to_outputs(cur + delta);
+        self.move_pointer_to(next_pos, delta, delta, time);
+    }
+
+    fn virtual_pointer_motion_absolute(
+        &mut self,
+        output: Option<&Output>,
+        x: u32,
+        y: u32,
+        x_extent: u32,
+        y_extent: u32,
+        time: InputTime,
+    ) {
+        if self.is_session_locked() {
+            return;
+        }
+        self.notify_user_activity();
+        let bounds = output
+            .filter(|out| {
+                self.outputs
+                    .iter()
+                    .any(|mo| mo.enabled && &mo.output == *out)
+            })
+            .map(|out| {
+                let rect = self.output_logical_rect(out);
+                (
+                    Point::from((rect.x, rect.y)),
+                    Size::from((rect.width, rect.height)),
+                )
+            })
+            .or_else(|| {
+                self.enabled_outputs_bounding_rect().map(|(origin, size)| {
+                    (
+                        Point::from((f64::from(origin.x), f64::from(origin.y))),
+                        Size::from((f64::from(size.w), f64::from(size.h))),
+                    )
+                })
+            });
+        let Some((origin, size)) = bounds else {
+            return;
+        };
+        let Some(pos) = compute_absolute_position(x, y, x_extent, y_extent, origin, size) else {
+            return;
+        };
+        let clamped = self.clamp_pointer_to_outputs(pos);
+        let cur = self
+            .seat
+            .get_pointer()
+            .map(|p| p.current_location())
+            .unwrap_or(clamped);
+        let delta = clamped - cur;
+        self.move_pointer_to(clamped, delta, delta, time);
+    }
+
+    fn virtual_pointer_button(&mut self, button: u32, state: ButtonState, time: InputTime) {
+        if self.is_session_locked() {
+            return;
+        }
+        self.notify_user_activity();
+        self.handle_pointer_button(button, state, SERIAL_COUNTER.next_serial(), time);
+    }
+
+    fn virtual_pointer_axis(&mut self, frame: AxisFrame) {
+        if self.is_session_locked() {
+            return;
+        }
+        self.notify_user_activity();
+        if let Some(pointer) = self.seat.get_pointer() {
+            pointer.axis(self, frame);
+        }
+    }
+
+    fn virtual_pointer_frame(&mut self) {
+        if self.is_session_locked() {
+            return;
+        }
+        if let Some(pointer) = self.seat.get_pointer() {
+            pointer.frame(self);
         }
     }
 }

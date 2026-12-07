@@ -48,6 +48,9 @@ use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_l
 use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_frame_v1, zwlr_screencopy_manager_v1,
 };
+use wayland_protocols_wlr::virtual_pointer::v1::client::{
+    zwlr_virtual_pointer_manager_v1, zwlr_virtual_pointer_v1,
+};
 
 const REQUIRED_GLOBALS: &[&str] = &[
     "wl_compositor",
@@ -64,6 +67,7 @@ const REQUIRED_GLOBALS: &[&str] = &[
     "zwp_text_input_manager_v3",
     "zwp_input_method_manager_v2",
     "zwp_virtual_keyboard_manager_v1",
+    "zwlr_virtual_pointer_manager_v1",
     "zwp_pointer_gestures_v1",
     "zwlr_foreign_toplevel_manager_v1",
     "ext_foreign_toplevel_list_v1",
@@ -1063,6 +1067,14 @@ fn headless_advertises_core_and_desktop_globals() -> Result<()> {
         state.globals.get("zwlr_screencopy_manager_v1").copied(),
         Some(3),
         "expected zwlr_screencopy_manager_v1 v3"
+    );
+    assert_eq!(
+        state
+            .globals
+            .get("zwlr_virtual_pointer_manager_v1")
+            .copied(),
+        Some(2),
+        "expected zwlr_virtual_pointer_manager_v1 v2"
     );
 
     assert!(
@@ -2483,6 +2495,7 @@ fn headless_security_context_hides_privileged_globals_and_ipc_socket_is_0600() -
         "ext_session_lock_manager_v1",
         "zwp_input_method_manager_v2",
         "zwp_virtual_keyboard_manager_v1",
+        "zwlr_virtual_pointer_manager_v1",
         "ext_foreign_toplevel_list_v1",
         "zwlr_foreign_toplevel_manager_v1",
         "zwlr_screencopy_manager_v1",
@@ -3932,6 +3945,484 @@ fn headless_reload_config_resizes_workspaces_migrates_windows_and_clamps_active(
     drop(event_queue);
     drop(conn);
     drop(events);
+    drop(ipc);
+
+    let status = compositor.quit_and_wait()?;
+    assert!(status.success(), "expected clean exit 0, got {status}");
+    Ok(())
+}
+
+fn create_argb_buffer<D>(
+    shm: &wl_shm::WlShm,
+    qh: &QueueHandle<D>,
+    width: i32,
+    height: i32,
+) -> (File, wl_shm_pool::WlShmPool, wl_buffer::WlBuffer)
+where
+    D: Dispatch<wl_shm_pool::WlShmPool, ()> + Dispatch<wl_buffer::WlBuffer, ()> + 'static,
+{
+    let stride = width * 4;
+    let byte_len = usize::try_from(stride * height).expect("valid SHM buffer byte size");
+    let mut file = tempfile::tempfile().expect("create shm tempfile");
+    file.set_len(byte_len as u64)
+        .expect("size shm tempfile for buffer");
+    file.flush().expect("flush shm tempfile");
+    let pool = shm.create_pool(file.as_fd(), stride * height, qh, ());
+    let buffer = pool.create_buffer(0, width, height, stride, wl_shm::Format::Argb8888, qh, ());
+    (file, pool, buffer)
+}
+
+struct VirtualPointerClientState {
+    compositor: Option<wl_compositor::WlCompositor>,
+    shm: Option<wl_shm::WlShm>,
+    wm_base: Option<xdg_wm_base::XdgWmBase>,
+    output: Option<wl_output::WlOutput>,
+    seat: Option<wl_seat::WlSeat>,
+    pointer: Option<wl_pointer::WlPointer>,
+    vptr_mgr: Option<zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1>,
+    configured_size: Option<(i32, i32)>,
+    surface_configured: bool,
+    pointer_enters: Vec<(ObjectId, f64, f64)>,
+    pointer_motions: Vec<(u32, f64, f64)>,
+    pointer_buttons: Vec<(u32, wl_pointer::ButtonState)>,
+    pointer_axes: Vec<(wl_pointer::Axis, f64)>,
+    pointer_axis_sources: Vec<wl_pointer::AxisSource>,
+    pointer_axis_v120: Vec<(wl_pointer::Axis, i32)>,
+    pointer_frames: usize,
+}
+
+impl VirtualPointerClientState {
+    fn new() -> Self {
+        Self {
+            compositor: None,
+            shm: None,
+            wm_base: None,
+            output: None,
+            seat: None,
+            pointer: None,
+            vptr_mgr: None,
+            configured_size: None,
+            surface_configured: false,
+            pointer_enters: Vec::new(),
+            pointer_motions: Vec::new(),
+            pointer_buttons: Vec::new(),
+            pointer_axes: Vec::new(),
+            pointer_axis_sources: Vec::new(),
+            pointer_axis_v120: Vec::new(),
+            pointer_frames: 0,
+        }
+    }
+}
+
+delegate_noop!(VirtualPointerClientState: ignore wl_compositor::WlCompositor);
+delegate_noop!(VirtualPointerClientState: ignore wl_shm::WlShm);
+delegate_noop!(VirtualPointerClientState: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(VirtualPointerClientState: ignore wl_buffer::WlBuffer);
+delegate_noop!(VirtualPointerClientState: ignore wl_surface::WlSurface);
+delegate_noop!(VirtualPointerClientState: ignore wl_output::WlOutput);
+delegate_noop!(VirtualPointerClientState: ignore zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1);
+delegate_noop!(VirtualPointerClientState: ignore zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1);
+
+impl Dispatch<wl_registry::WlRegistry, ()> for VirtualPointerClientState {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match interface.as_str() {
+                "wl_compositor" => {
+                    state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                }
+                "wl_shm" => {
+                    state.shm = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "xdg_wm_base" => {
+                    state.wm_base = Some(registry.bind(name, version.min(5), qh, ()));
+                }
+                "wl_output" if state.output.is_none() => {
+                    state.output = Some(registry.bind(name, version.min(4), qh, ()));
+                }
+                "wl_seat" if state.seat.is_none() => {
+                    state.seat = Some(registry.bind(name, version.min(8), qh, ()));
+                }
+                "zwlr_virtual_pointer_manager_v1" => {
+                    state.vptr_mgr = Some(registry.bind(name, version.min(2), qh, ()));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<xdg_wm_base::XdgWmBase, ()> for VirtualPointerClientState {
+    fn event(
+        _: &mut Self,
+        wm_base: &xdg_wm_base::XdgWmBase,
+        event: xdg_wm_base::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            wm_base.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<xdg_surface::XdgSurface, ()> for VirtualPointerClientState {
+    fn event(
+        state: &mut Self,
+        xdg_surface: &xdg_surface::XdgSurface,
+        event: xdg_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            xdg_surface.ack_configure(serial);
+            state.surface_configured = true;
+        }
+    }
+}
+
+impl Dispatch<xdg_toplevel::XdgToplevel, ()> for VirtualPointerClientState {
+    fn event(
+        state: &mut Self,
+        _: &xdg_toplevel::XdgToplevel,
+        event: xdg_toplevel::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_toplevel::Event::Configure { width, height, .. } = event {
+            if width > 0 && height > 0 {
+                state.configured_size = Some((width, height));
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for VirtualPointerClientState {
+    fn event(
+        state: &mut Self,
+        seat: &wl_seat::WlSeat,
+        event: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities { capabilities } = event {
+            if let WEnum::Value(caps) = capabilities {
+                if caps.contains(wl_seat::Capability::Pointer) && state.pointer.is_none() {
+                    state.pointer = Some(seat.get_pointer(qh, ()));
+                }
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_pointer::WlPointer, ()> for VirtualPointerClientState {
+    fn event(
+        state: &mut Self,
+        _: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter {
+                surface,
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                state
+                    .pointer_enters
+                    .push((surface.id(), surface_x, surface_y));
+            }
+            wl_pointer::Event::Motion {
+                time,
+                surface_x,
+                surface_y,
+            } => {
+                state.pointer_motions.push((time, surface_x, surface_y));
+            }
+            wl_pointer::Event::Button {
+                button, state: st, ..
+            } => {
+                if let WEnum::Value(btn_state) = st {
+                    state.pointer_buttons.push((button, btn_state));
+                }
+            }
+            wl_pointer::Event::Axis { axis, value, .. } => {
+                if let WEnum::Value(ax) = axis {
+                    state.pointer_axes.push((ax, value));
+                }
+            }
+            wl_pointer::Event::AxisSource { axis_source } => {
+                if let WEnum::Value(src) = axis_source {
+                    state.pointer_axis_sources.push(src);
+                }
+            }
+            wl_pointer::Event::AxisValue120 { axis, value120 } => {
+                if let WEnum::Value(ax) = axis {
+                    state.pointer_axis_v120.push((ax, value120));
+                }
+            }
+            wl_pointer::Event::Frame => {
+                state.pointer_frames += 1;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn pump_vp_until<F>(
+    event_queue: &mut EventQueue<VirtualPointerClientState>,
+    state: &mut VirtualPointerClientState,
+    description: &str,
+    mut pred: F,
+) -> Result<()>
+where
+    F: FnMut(&VirtualPointerClientState) -> bool,
+{
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        event_queue.roundtrip(state)?;
+        if pred(state) {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    bail!(
+        "timed out waiting for {description}; enters={:?}, motions={:?}, buttons={:?}, axes={:?}, sources={:?}, v120={:?}",
+        state.pointer_enters,
+        state.pointer_motions,
+        state.pointer_buttons,
+        state.pointer_axes,
+        state.pointer_axis_sources,
+        state.pointer_axis_v120,
+    );
+}
+
+#[test]
+fn headless_virtual_pointer_moves_clicks_and_scrolls() -> Result<()> {
+    let compositor = HeadlessCompositor::spawn(&minimal_headless_config(0))?;
+    let mut ipc = IpcClient::connect(&compositor.ipc_socket)?;
+    let (logical_w, logical_h) = match ipc.send(&Request::GetOutputs)? {
+        Response::Outputs { outputs } => {
+            let out = outputs
+                .into_iter()
+                .find(|o| o.enabled)
+                .context("expected enabled headless output")?;
+            (
+                (f64::from(out.width) / out.scale).round() as i32,
+                (f64::from(out.height) / out.scale).round() as i32,
+            )
+        }
+        other => bail!("expected Response::Outputs, got {other:?}"),
+    };
+
+    let conn = compositor.connect_wayland()?;
+    let mut event_queue = conn.new_event_queue::<VirtualPointerClientState>();
+    let qh = event_queue.handle();
+    let mut state = VirtualPointerClientState::new();
+    let _registry = conn.display().get_registry(&qh, ());
+    event_queue.roundtrip(&mut state)?;
+    event_queue.roundtrip(&mut state)?;
+
+    let wl_comp = state
+        .compositor
+        .as_ref()
+        .context("missing wl_compositor")?
+        .clone();
+    let shm = state.shm.as_ref().context("missing wl_shm")?.clone();
+    let wm_base = state
+        .wm_base
+        .as_ref()
+        .context("missing xdg_wm_base")?
+        .clone();
+    let output = state.output.as_ref().context("missing wl_output")?.clone();
+    let seat = state.seat.as_ref().context("missing wl_seat")?.clone();
+    let vptr_mgr = state
+        .vptr_mgr
+        .as_ref()
+        .context("missing zwlr_virtual_pointer_manager_v1")?
+        .clone();
+    anyhow::ensure!(
+        state.pointer.is_some(),
+        "wl_seat did not advertise Pointer capability"
+    );
+
+    let surface = wl_comp.create_surface(&qh, ());
+    let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
+    let toplevel = xdg_surface.get_toplevel(&qh, ());
+    toplevel.set_app_id("org.kanso.virtual-pointer-e2e".to_string());
+    toplevel.set_title("virtual-pointer-e2e".to_string());
+    toplevel.set_fullscreen(Some(&output));
+    surface.commit();
+
+    pump_vp_until(&mut event_queue, &mut state, "xdg_surface configure", |s| {
+        s.surface_configured
+    })?;
+    let (buf_w, buf_h) = state.configured_size.unwrap_or((logical_w, logical_h));
+    let (shm_file, pool, buffer) = create_argb_buffer(&shm, &qh, buf_w, buf_h);
+    surface.attach(Some(&buffer), 0, 0);
+    surface.damage(0, 0, buf_w, buf_h);
+    surface.commit();
+    event_queue.roundtrip(&mut state)?;
+
+    let surf_id = surface.id();
+    let vptr = vptr_mgr.create_virtual_pointer(Some(&seat), &qh, ());
+    let abs_x = f64::from(logical_w) * 0.5;
+    let abs_y = f64::from(logical_h) * 0.25;
+    vptr.motion_absolute(10, 500, 250, 1000, 1000);
+    vptr.frame();
+    let _ = conn.flush();
+
+    pump_vp_until(
+        &mut event_queue,
+        &mut state,
+        "absolute virtual pointer move",
+        |s| {
+            s.pointer_enters.iter().any(|(id, x, y)| {
+                *id == surf_id && (*x - abs_x).abs() <= 2.0 && (*y - abs_y).abs() <= 2.0
+            }) || s
+                .pointer_motions
+                .iter()
+                .any(|(_, x, y)| (*x - abs_x).abs() <= 2.0 && (*y - abs_y).abs() <= 2.0)
+        },
+    )?;
+
+    // Relative motion from current position.
+    let rel_x = abs_x + 40.0;
+    let rel_y = abs_y - 20.0;
+    vptr.motion(20, 40.0, -20.0);
+    vptr.frame();
+    let _ = conn.flush();
+    pump_vp_until(
+        &mut event_queue,
+        &mut state,
+        "relative virtual pointer motion",
+        |s| {
+            s.pointer_motions
+                .iter()
+                .any(|(_, x, y)| (*x - rel_x).abs() <= 2.0 && (*y - rel_y).abs() <= 2.0)
+        },
+    )?;
+
+    // Left click press + release.
+    const BTN_LEFT: u32 = 0x110;
+    const BTN_RIGHT: u32 = 0x111;
+    vptr.button(30, BTN_LEFT, wl_pointer::ButtonState::Pressed);
+    vptr.button(31, BTN_LEFT, wl_pointer::ButtonState::Released);
+    vptr.frame();
+    let _ = conn.flush();
+    pump_vp_until(
+        &mut event_queue,
+        &mut state,
+        "left click press and release",
+        |s| {
+            s.pointer_buttons
+                .contains(&(BTN_LEFT, wl_pointer::ButtonState::Pressed))
+                && s.pointer_buttons
+                    .contains(&(BTN_LEFT, wl_pointer::ButtonState::Released))
+        },
+    )?;
+
+    // Continuous smooth scroll.
+    vptr.axis_source(wl_pointer::AxisSource::Continuous);
+    vptr.axis(40, wl_pointer::Axis::VerticalScroll, 15.0);
+    vptr.frame();
+    let _ = conn.flush();
+    pump_vp_until(
+        &mut event_queue,
+        &mut state,
+        "continuous vertical scroll",
+        |s| {
+            s.pointer_axis_sources
+                .contains(&wl_pointer::AxisSource::Continuous)
+                && s.pointer_axes.iter().any(|(ax, v)| {
+                    *ax == wl_pointer::Axis::VerticalScroll && (*v - 15.0).abs() <= 0.1
+                })
+        },
+    )?;
+
+    // Discrete wheel scroll.
+    vptr.axis_source(wl_pointer::AxisSource::Wheel);
+    vptr.axis_discrete(50, wl_pointer::Axis::VerticalScroll, 15.0, 1);
+    vptr.frame();
+    let _ = conn.flush();
+    pump_vp_until(&mut event_queue, &mut state, "discrete wheel scroll", |s| {
+        s.pointer_axis_sources
+            .contains(&wl_pointer::AxisSource::Wheel)
+            && s.pointer_axis_v120
+                .contains(&(wl_pointer::Axis::VerticalScroll, 120))
+    })?;
+
+    vptr.destroy();
+
+    // Output-bound virtual pointer + automatic button release on destroy.
+    let vptr_out = vptr_mgr.create_virtual_pointer_with_output(Some(&seat), Some(&output), &qh, ());
+    let out_x = f64::from(logical_w) * 0.25;
+    let out_y = f64::from(logical_h) * 0.5;
+    vptr_out.motion_absolute(60, 250, 500, 1000, 1000);
+    vptr_out.frame();
+    let _ = conn.flush();
+    pump_vp_until(
+        &mut event_queue,
+        &mut state,
+        "output-bound absolute virtual pointer motion",
+        |s| {
+            s.pointer_motions
+                .iter()
+                .any(|(_, x, y)| (*x - out_x).abs() <= 2.0 && (*y - out_y).abs() <= 2.0)
+        },
+    )?;
+
+    vptr_out.button(70, BTN_RIGHT, wl_pointer::ButtonState::Pressed);
+    vptr_out.frame();
+    let _ = conn.flush();
+    pump_vp_until(&mut event_queue, &mut state, "right button pressed", |s| {
+        s.pointer_buttons
+            .contains(&(BTN_RIGHT, wl_pointer::ButtonState::Pressed))
+    })?;
+
+    vptr_out.destroy();
+    let _ = conn.flush();
+    pump_vp_until(
+        &mut event_queue,
+        &mut state,
+        "automatic right button release on destroy",
+        |s| {
+            s.pointer_buttons
+                .contains(&(BTN_RIGHT, wl_pointer::ButtonState::Released))
+        },
+    )?;
+    assert!(
+        state.pointer_frames >= 1,
+        "expected wl_pointer.frame notifications"
+    );
+
+    toplevel.destroy();
+    xdg_surface.destroy();
+    surface.destroy();
+    buffer.destroy();
+    pool.destroy();
+    drop(shm_file);
+    event_queue.roundtrip(&mut state)?;
+    drop(event_queue);
+    drop(conn);
     drop(ipc);
 
     let status = compositor.quit_and_wait()?;

@@ -12,6 +12,7 @@ pub mod screencopy;
 pub mod session;
 pub mod state;
 pub mod util;
+pub mod virtual_pointer;
 pub mod watcher;
 pub mod xwayland;
 

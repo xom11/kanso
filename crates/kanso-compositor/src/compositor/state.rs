@@ -130,6 +130,7 @@ use super::util::{
     convert_window_rules, expand_path, lock_or_recover, output_mode_name, parse_edge_str,
     parse_launch_mode_str, parse_output_mode_str, spawn_command, spawn_shell, SpawnEnv,
 };
+use super::virtual_pointer::VirtualPointerManagerState;
 use super::watcher::ConfigWatcher;
 use super::xwayland::XwaylandSupervisor;
 
@@ -287,6 +288,7 @@ pub struct KansoState<B: BackendOps + 'static> {
     pub text_input_state: TextInputManagerState,
     pub input_method_state: InputMethodManagerState,
     pub virtual_keyboard_state: VirtualKeyboardManagerState,
+    pub virtual_pointer_state: VirtualPointerManagerState,
     pub foreign_toplevel_list_state: ForeignToplevelListState,
     pub wlr_foreign_toplevel_state: WlrForeignToplevelManagerState,
     pub screencopy_state: ScreencopyManagerState,
@@ -397,6 +399,8 @@ impl<B: BackendOps + 'static> KansoState<B> {
             InputMethodManagerState::new::<Self, _>(&dh, client_is_unrestricted);
         let virtual_keyboard_state =
             VirtualKeyboardManagerState::new::<Self, _>(&dh, client_is_unrestricted);
+        let virtual_pointer_state =
+            VirtualPointerManagerState::new_with_filter::<Self, _>(&dh, client_is_unrestricted);
         let foreign_toplevel_list_state =
             ForeignToplevelListState::new_with_filter::<Self>(&dh, client_is_unrestricted);
         let wlr_foreign_toplevel_state =
@@ -561,6 +565,7 @@ impl<B: BackendOps + 'static> KansoState<B> {
             text_input_state,
             input_method_state,
             virtual_keyboard_state,
+            virtual_pointer_state,
             foreign_toplevel_list_state,
             wlr_foreign_toplevel_state,
             screencopy_state,
