@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -129,12 +130,13 @@ jobs:
         with:
           name: ${{ vars.CACHIX_CACHE_NAME || 'kanso' }}
           authToken: ${{ env.CACHIX_AUTH_TOKEN }}
+          skipPush: true
 
       - name: Workspace clippy inside Nix devShell
-        run: nix develop --command cargo clippy --workspace -- -D warnings
+        run: nix develop --command cargo clippy --locked --workspace -- -D warnings
 
       - name: Workspace tests inside Nix devShell
-        run: nix develop --command cargo test --workspace
+        run: nix develop --command cargo test --locked --workspace
 
       - name: Build Kanso package via Nix
         run: nix build .#kanso --print-build-logs
@@ -145,3 +147,7 @@ jobs:
           test -x result/bin/kanso
           test -f result/share/wayland-sessions/kanso.desktop
           test -f result/share/xdg-desktop-portal/kanso-portals.conf
+
+      - name: Push Kanso package to Cachix
+        if: env.CACHIX_AUTH_TOKEN != '' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+        run: cachix push "${{ vars.CACHIX_CACHE_NAME || 'kanso' }}" result

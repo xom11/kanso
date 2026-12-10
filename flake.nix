@@ -93,9 +93,12 @@
         }
     )
     // {
-      overlays.default = final: _prev: {
-        kanso = final.callPackage ./nix/package.nix {inherit gitRev;};
-      };
+      overlays.default = _final: prev: let
+        system = prev.stdenv.hostPlatform.system;
+      in
+        nixpkgs.lib.optionalAttrs (self.packages ? ${system}) {
+          kanso = self.packages.${system}.kanso;
+        };
 
       nixosModules = rec {
         default = import ./nix/nixos-module.nix {inherit self;};
