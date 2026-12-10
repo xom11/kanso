@@ -1,0 +1,60 @@
+name: Update flake.lock
+
+on:
+  schedule:
+    # Weekly on Monday 03:00 UTC to keep kanso's nixpkgs/glibc close to nixpkgs-unstable
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: flake-update
+  cancel-in-progress: true
+
+jobs:
+  update:
+    name: Update flake.lock
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: DeterminateSystems/nix-installer-action@main
+
+      - name: Update flake.lock
+        run: nix flake update
+
+      - name: Check for flake.lock changes
+        id: diff
+        run: |
+          if git diff --quiet flake.lock; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Verify flake evaluation
+        if: steps.diff.outputs.changed == 'true'
+        run: nix flake check --no-build --all-systems
+
+      - name: Open or update pull request
+        if: steps.diff.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          branch="chore/flake-update"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
+          git add flake.lock
+          git commit -m "nix: update flake.lock"
+          git push --force origin "$branch"
+          if ! gh pr list --head "$branch" --state open --json number --jq 'length' | grep -qx '[1-9][0-9]*'; then
+            gh pr create \
+              --base main \
+              --head "$branch" \
+              --title "nix: update flake.lock" \
+              --body "Automated weekly \`nix flake update\` to keep \`kanso\`'s locked \`nixpkgs\`/\`glibc\` close to \`nixpkgs-unstable\`. Merging into \`main\` triggers CI to build and push the updated Cachix artifacts."
+          fi
